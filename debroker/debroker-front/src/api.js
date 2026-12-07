@@ -1,0 +1,154 @@
+import axios from "axios";
+
+const api = axios.create({
+  timeout: 10000,
+});
+
+api.interceptors.request.use(
+  (config) => {
+    const token = localStorage.getItem("token");
+
+    if (token) {
+      config.headers.Authorization = `Bearer ${token}`;
+    }
+
+    return config;
+  },
+  (error) => Promise.reject(error),
+);
+
+export const login = async (username, password) => {
+  const { data } = await axios.post("/api/login", {
+    username,
+    password,
+  });
+  return data;
+};
+
+export const verifyToken = async (token) => {
+  await axios.get("/api/verify-token", {
+    headers: {
+      Authorization: "Bearer " + token,
+    },
+  });
+};
+
+export const getTotals = async (from, to) => {
+  const { data } = await api.get("/api/totals", {
+    params: {
+      from,
+      to,
+    },
+  });
+  return data;
+};
+
+export const getAccounts = async (from, to) => {
+  const { data } = await api.get("/api/accounts", {
+    params: {
+      from,
+      to,
+    },
+  });
+  return data;
+};
+
+export const createAccount = async (account) => {
+  await api.post("/api/accounts", account);
+};
+
+export const editAccount = async (id, account) => {
+  await api.put("/api/accounts/" + id, account);
+};
+
+export const deleteAccount = async (id) => {
+  await api.delete("/api/accounts/" + id);
+};
+
+export const getLimits = async (from, to) => {
+  const { data } = await api.get("/api/limits", {
+    params: {
+      from,
+      to,
+    },
+  });
+  return data;
+};
+
+export const createLimit = async (limit) => {
+  await api.post("/api/limits", limit);
+};
+
+export const editLimit = async (id, limit) => {
+  await api.put("/api/limits/" + id, limit);
+};
+
+export const deleteLimit = async (id) => {
+  await api.delete("/api/limits/" + id);
+};
+
+export const getOperations = async (startDate, endDate) => {
+  const { data } = await api.get("/api/operations", {
+    params: {
+      startDate,
+      endDate,
+    },
+  });
+  return data;
+};
+
+export const getTransfers = async (startDate, endDate) => {
+  const { data } = await api.get("/api/transfers", {
+    params: {
+      startDate,
+      endDate,
+    },
+  });
+  return data;
+};
+
+export const getDebts = async (startDate, endDate) => {
+  const { data } = await api.get("/api/debts", {
+    params: {
+      startDate,
+      endDate,
+    },
+  });
+  return data;
+};
+
+export const createOperation = async (operation) => {
+  await api.post("/api/operations", operation);
+};
+
+export const createTransfer = async (transfers) => {
+  await api.post("/api/transfers", transfers);
+};
+
+export const createDebt = async (debt) => {
+  await api.post("/api/debts", debt);
+};
+
+export const editOperation = async (id, operation) => {
+  await api.put("/api/operations/" + id, operation);
+};
+
+export const editTransfer = async (id, transfers) => {
+  await api.put("/api/transfers/" + id, transfers);
+};
+
+export const editDebt = async (id, debt) => {
+  await api.put("/api/debts/" + id, debt);
+};
+
+export const deleteOperation = async (id) => {
+  await api.delete("/api/operations/" + id);
+};
+
+export const deleteTransfer = async (id) => {
+  await api.delete("/api/transfers/" + id);
+};
+
+export const deleteDebt = async (id) => {
+  await api.delete("/api/debts/" + id);
+};
