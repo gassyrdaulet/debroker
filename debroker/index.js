@@ -3,7 +3,7 @@ import "./env.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import express from "express";
-import db from "./db/database.js";
+import { q, ready } from "./db/database.js";
 import jwt from "jsonwebtoken";
 import { verifyPassword } from "./auth.js";
 
@@ -36,17 +36,199 @@ const authenticate = (req, res, next) => {
   });
 };
 
+// Обёртка для async-обработчиков: любая ошибка → 400 (ошибка ввода) или 500
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+const bad = (message) => new HttpError(400, message);
+const handle = (fn) => async (req, res) => {
+  try {
+    const result = await fn(req, res);
+    if (result !== undefined && !res.headersSent) res.json(result);
+  } catch (e) {
+    if (!res.headersSent) res.status(e.status || 500).json({ error: e.message });
+  }
+};
+
+// ---------- Даты и периоды ----------
+
 // Даты в БД хранятся как строки ("YYYY-MM-DDTHH:mm:ss" или "YYYY-MM-DD HH:mm:ss" —
 // формат исторически не всегда одинаковый). Если использовать голую "YYYY-MM-DD"
 // как верхнюю границу в BETWEEN, любая запись ЭТОГО ЖЕ дня с временем окажется
 // лексикографически больше границы и будет случайно исключена. Поэтому для
-// сравнения по дате-времени берём начало СЛЕДУЮЩЕГО календарного дня — это
-// однозначно больше любой временной метки внутри выбранного дня.
+// сравнения по дате-времени берём начало СЛЕДУЮЩЕГО календарного дня.
 function exclusiveEndDate(dateStr) {
-  const d = new Date(dateStr);
-  d.setDate(d.getDate() + 1);
-  return d.toISOString().split("T")[0];
+  const [y, m, d] = dateStr.split("-").map(Number);
+  const next = new Date(Date.UTC(y, m - 1, d + 1));
+  return next.toISOString().split("T")[0];
 }
+
+const today = () => new Date().toISOString().split("T")[0];
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const MONTH_RE = /^\d{6}$/; // MMYYYY
+
+// Месяцы периода в формате MMYYYY
+function monthsBetween(from, to) {
+  let [y, m] = from.split("-").map(Number);
+  const [ey, em] = to.split("-").map(Number);
+  const months = [];
+  while (y < ey || (y === ey && m <= em)) {
+    months.push(String(m).padStart(2, "0") + y);
+    m++;
+    if (m > 12) {
+      m = 1;
+      y++;
+    }
+  }
+  return months;
+}
+
+// MMYYYY → { from: 'YYYY-MM-01', to: первое число следующего месяца, next: MMYYYY }
+function monthRange(mmyyyy) {
+  const m = Number(mmyyyy.slice(0, 2));
+  const y = Number(mmyyyy.slice(2));
+  const ny = m === 12 ? y + 1 : y;
+  const nm = m === 12 ? 1 : m + 1;
+  return {
+    from: `${y}-${String(m).padStart(2, "0")}-01`,
+    to: `${ny}-${String(nm).padStart(2, "0")}-01`,
+    next: String(nm).padStart(2, "0") + ny,
+  };
+}
+
+// from/to из query (поддерживаются оба варианта имён) → границы периода
+function period(query) {
+  const from = query.from || query.startDate;
+  const to = query.to || query.endDate || today();
+  if (!from || !DAY_RE.test(from) || !DAY_RE.test(to)) {
+    throw bad("Укажите период в формате YYYY-MM-DD");
+  }
+  const months = monthsBetween(from, to);
+  if (months.length === 0) throw bad("Некорректный период");
+  return { from, to, exclusiveTo: exclusiveEndDate(to), months };
+}
+const marks = (arr) => arr.map(() => "?").join(",");
+
+// ---------- Валидация ----------
+
+const DATE_TIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/;
+
+function parseDateTime(date, { required = false } = {}) {
+  if (!date) {
+    if (required) throw bad("Не все обязательные поля заполнены");
+    return new Date().toISOString().slice(0, 19).replace("T", " ");
+  }
+  if (!DATE_TIME_RE.test(date)) {
+    throw bad(
+      "Некорректный формат даты (ожидается ГГГГ-ММ-ДДTHH:MM или ГГГГ-ММ-ДДTHH:MM:SS)",
+    );
+  }
+  return date.replace("T", " ");
+}
+
+function parseAmount(amount, { positive = false } = {}) {
+  const n = parseFloat(amount);
+  if (isNaN(n) || n < 0 || (positive && n === 0)) {
+    throw bad("Сумма должна быть положительным числом");
+  }
+  return n;
+}
+
+function parseComment(comment) {
+  const c = comment ? String(comment).trim() : "";
+  if (c.length > 255) {
+    throw bad("Комментарий слишком длинный (максимум 255 символов)");
+  }
+  return c;
+}
+
+function parseName(name, what) {
+  if (typeof name !== "string" || name.trim().length === 0 || name.length > 50) {
+    throw bad(`Некорректное название ${what}`);
+  }
+  return name.trim();
+}
+
+function parseMonth(month) {
+  if (!MONTH_RE.test(month || "")) {
+    throw bad("Неверный формат месяца (ожидается ММГГГГ)");
+  }
+  return month;
+}
+
+const isBlank = (v) => v === null || v === undefined || v === "";
+
+// ---------- Расчёты ----------
+
+// Движение денег по счетам за период. Долги считаются по дате возникновения,
+// погашения — по своей дате, поэтому прошлые периоды не меняются задним числом.
+async function accountsWithBalance(username, months, from, exclusiveTo) {
+  const rows = await q.all(
+    `
+    SELECT
+      a.*,
+      COALESCE(o.sumIn, 0)
+      - COALESCE(o.sumExpense, 0)
+      + COALESCE(d.sumDebt, 0)
+      + COALESCE(p.sumPay, 0)
+      - COALESCE(t1.sumOut, 0)
+      + COALESCE(t2.sumIn, 0) AS balanceDiff
+    FROM accounts a
+    LEFT JOIN (
+      SELECT accountId,
+        SUM(CASE WHEN type IN ('income', 'inflow') THEN amount END) AS sumIn,
+        SUM(CASE WHEN type = 'expense' THEN amount END) AS sumExpense
+      FROM operations
+      WHERE date >= ? AND date < ? AND user = ?
+      GROUP BY accountId
+    ) o ON o.accountId = a.id
+    LEFT JOIN (
+      SELECT accountId,
+        SUM(CASE WHEN direction = 'lent' THEN -amount ELSE amount END) AS sumDebt
+      FROM debts
+      WHERE date >= ? AND date < ? AND user = ?
+      GROUP BY accountId
+    ) d ON d.accountId = a.id
+    LEFT JOIN (
+      SELECT dp.accountId,
+        SUM(CASE WHEN dd.direction = 'lent' THEN dp.amount ELSE -dp.amount END) AS sumPay
+      FROM debt_payments dp
+      JOIN debts dd ON dd.id = dp.debtId
+      WHERE dp.date >= ? AND dp.date < ? AND dp.user = ?
+      GROUP BY dp.accountId
+    ) p ON p.accountId = a.id
+    LEFT JOIN (
+      SELECT accountId, SUM(amount) AS sumOut
+      FROM transfers
+      WHERE date >= ? AND date < ? AND user = ?
+      GROUP BY accountId
+    ) t1 ON t1.accountId = a.id
+    LEFT JOIN (
+      SELECT accountToId, SUM(amount) AS sumIn
+      FROM transfers
+      WHERE date >= ? AND date < ? AND user = ?
+      GROUP BY accountToId
+    ) t2 ON t2.accountToId = a.id
+    WHERE a.month IN (${marks(months)}) AND a.isDeleted = 0 AND a.user = ?
+    `,
+    [
+      ...[from, exclusiveTo, username],
+      ...[from, exclusiveTo, username],
+      ...[from, exclusiveTo, username],
+      ...[from, exclusiveTo, username],
+      ...[from, exclusiveTo, username],
+      ...months,
+      username,
+    ],
+  );
+  rows.sort((a, b) => parseInt(a.month) - parseInt(b.month) || a.id - b.id);
+  return rows;
+}
+
+// ---------- Авторизация ----------
 
 router.get("/verify-token", authenticate, (_req, res) => {
   res.status(200).json({ message: "OK" });
@@ -68,961 +250,716 @@ router.post("/login", (req, res) => {
   res.json({ token, username });
 });
 
-router.get("/totals", authenticate, (req, res) => {
-  const { username } = req.user;
-  const { from, to } = req.query;
+// ---------- Итоги ----------
 
-  if (!from) {
-    return res.status(400).json({ error: "Укажите дату начала периода" });
-  }
+router.get(
+  "/totals",
+  authenticate,
+  handle(async (req) => {
+    const { username } = req.user;
+    const { from, exclusiveTo, months } = period(req.query);
 
-  const toDate = to || new Date().toISOString().split("T")[0];
-
-  const months = [];
-  let current = new Date(from);
-  const end = new Date(toDate);
-  current.setDate(1);
-  end.setDate(1);
-
-  while (current <= end) {
-    let formattedMonth = current.toISOString().slice(0, 7).replace("-", ""); // YYYYMM
-    let formatted = formattedMonth.slice(4, 6) + formattedMonth.slice(0, 4); // MMYYYY
-    months.push(formatted);
-    current.setMonth(current.getMonth() + 1);
-  }
-
-  if (months.length === 0) {
-    return res.status(400).json({ error: "Некорректный период" });
-  }
-
-  const placeholders = months.map(() => "?").join(",");
-  const exclusiveTo = exclusiveEndDate(toDate);
-
-  db.get(
-    `
-    SELECT
-      COALESCE(SUM(CASE WHEN type = 'income' THEN amount END), 0) AS totalIncome,
-      COALESCE(SUM(CASE WHEN type = 'expense' THEN amount END), 0) AS totalExpense
-    FROM operations
-    WHERE date >= ? AND date < ? AND user = ?
-    `,
-    [from, exclusiveTo, username],
-    (err, row) => {
-      if (err) return res.status(500).json({ error: err.message });
-      db.get(
-        `
-        SELECT
-          COALESCE(SUM(CASE
-            WHEN paid = 0 AND direction = 'lent' THEN -amount
-            WHEN paid = 0 THEN amount
-            ELSE 0 END), 0) AS totalDebt
-        FROM debts
-        WHERE date >= ? AND date < ? AND user = ?
-        `,
-        [from, exclusiveTo, username],
-        (err, debtsRow) => {
-          if (err) return res.status(500).json({ error: err.message });
-
-          db.get(
-            `
-            SELECT COALESCE(SUM(amount), 0) AS totalLimits
-            FROM limits
-            WHERE month IN (${placeholders}) AND isDeleted = 0 AND user = ?
-            `,
-            [...months, username],
-
-            (err2, limitRow) => {
-              if (err2) return res.status(500).json({ error: err2.message });
-
-              db.get(
-                `
-                SELECT COALESCE(SUM(opening), 0) AS totalOpenings
-                FROM accounts
-                WHERE month IN (${placeholders}) AND isDeleted = 0 AND user = ?
-                `,
-                [...months, username],
-                (err2, accountRow) => {
-                  if (err2)
-                    return res.status(500).json({ error: err2.message });
-
-                  res.json({
-                    ...row,
-                    totalOpenings: accountRow.totalOpenings,
-                    totalLimits: limitRow.totalLimits,
-                    totalDebt: debtsRow.totalDebt,
-                  });
-                },
-              );
-            },
-          );
-        },
-      );
-    },
-  );
-});
-
-router.get("/limits", authenticate, (req, res) => {
-  const { username } = req.user;
-  const { from, to } = req.query;
-  const toDate = to || new Date().toISOString().split("T")[0];
-  const months = [];
-  let current = new Date(from);
-  const end = new Date(toDate);
-  current.setDate(1);
-  end.setDate(1);
-  while (current <= end) {
-    let formattedMonth = current.toISOString().slice(0, 7).replace("-", "");
-    let formatted = formattedMonth.slice(4, 6) + formattedMonth.slice(0, 4);
-    months.push(formatted);
-    current.setMonth(current.getMonth() + 1);
-  }
-  if (months.length === 0) {
-    return res.status(400).json({ error: "Некорректный период" });
-  }
-  const placeholders = months.map(() => "?").join(",");
-  const exclusiveTo = exclusiveEndDate(toDate);
-  db.all(
-    `
-    SELECT
-      l.*,
-      COALESCE(SUM(o.amount), 0) AS totalSpent
-    FROM limits l
-    LEFT JOIN operations o ON o.limitId = l.id AND o.type = 'expense'
-      AND o.date >= ? AND o.date < ?
-    WHERE l.month IN (${placeholders}) AND l.isDeleted = 0 AND l.user = ?
-    GROUP BY l.id
-    `,
-    [from, exclusiveTo, ...months, username],
-    (err, rows) => {
-      if (err) return res.status(500).json({ error: err.message });
-      rows.sort((a, b) => parseInt(a.month) - parseInt(b.month));
-      res.json(rows);
-    },
-  );
-});
-
-router.get("/accounts", authenticate, (req, res) => {
-  const { username } = req.user;
-  const { from, to } = req.query;
-  const toDate = to || new Date().toISOString().split("T")[0];
-  const months = [];
-  let current = new Date(from);
-  const end = new Date(toDate);
-  current.setDate(1);
-  end.setDate(1);
-  while (current <= end) {
-    let formattedMonth = current.toISOString().slice(0, 7).replace("-", "");
-    let formatted = formattedMonth.slice(4, 6) + formattedMonth.slice(0, 4);
-    months.push(formatted);
-    current.setMonth(current.getMonth() + 1);
-  }
-  if (months.length === 0) {
-    return res.status(400).json({ error: "Некорректный период" });
-  }
-  const placeholders = months.map(() => "?").join(",");
-  const exclusiveTo = exclusiveEndDate(toDate);
-  db.all(
-    `
-    SELECT
-      a.*,
-      COALESCE(o.sumIncome,0)
-      - COALESCE(o.sumExpense,0)
-      + COALESCE(d.sumDebt,0)
-      - COALESCE(t1.sumTransferOut,0)
-      + COALESCE(t2.sumTransferIn,0) AS balanceDiff
-    FROM accounts a
-    LEFT JOIN (
-      SELECT accountId,
-        SUM(CASE WHEN type='income' THEN amount END) AS sumIncome,
-        SUM(CASE WHEN type='expense' THEN amount END) AS sumExpense
+    const ops = await q.get(
+      `
+      SELECT
+        COALESCE(SUM(CASE WHEN type = 'income' THEN amount END), 0) AS totalIncome,
+        COALESCE(SUM(CASE WHEN type = 'inflow' THEN amount END), 0) AS totalInflow,
+        COALESCE(SUM(CASE WHEN type = 'expense' THEN amount END), 0) AS totalExpense
       FROM operations
-      WHERE date >= ? AND date < ?
-      GROUP BY accountId
-    ) o ON o.accountId = a.id
-    LEFT JOIN (
-      SELECT accountId,
-        SUM(CASE
-          WHEN paid=0 AND direction='lent' THEN -amount
-          WHEN paid=0 THEN amount
-          ELSE 0 END) AS sumDebt
-      FROM debts
-      WHERE date >= ? AND date < ?
-      GROUP BY accountId
-    ) d ON d.accountId = a.id
-    LEFT JOIN (
-      SELECT accountId,
-        SUM(amount) AS sumTransferOut
-      FROM transfers
-      WHERE date >= ? AND date < ?
-      GROUP BY accountId
-    ) t1 ON t1.accountId = a.id
-    LEFT JOIN (
-      SELECT accountToId,
-        SUM(amount) AS sumTransferIn
-      FROM transfers
-      WHERE date >= ? AND date < ?
-      GROUP BY accountToId
-    ) t2 ON t2.accountToId = a.id
-    WHERE a.month IN (${placeholders}) AND a.isDeleted = 0 AND a.user = ?
-    `,
-    [
-      from, exclusiveTo,
-      from, exclusiveTo,
-      from, exclusiveTo,
-      from, exclusiveTo,
-      ...months,
-      username,
-    ],
-    (err, rows) => {
-      if (err) {
-        return res.status(500).json({ error: err.message });
-      }
+      WHERE date >= ? AND date < ? AND user = ?
+      `,
+      [from, exclusiveTo, username],
+    );
 
-      rows.sort((a, b) => parseInt(a.month) - parseInt(b.month));
-      res.json(rows);
-    },
-  );
-});
+    // Движение денег из-за долгов за период (займы и погашения)
+    const debtIn = await q.get(
+      `SELECT COALESCE(SUM(CASE WHEN direction = 'lent' THEN -amount ELSE amount END), 0) AS v
+       FROM debts WHERE date >= ? AND date < ? AND user = ?`,
+      [from, exclusiveTo, username],
+    );
+    const debtPay = await q.get(
+      `SELECT COALESCE(SUM(CASE WHEN d.direction = 'lent' THEN p.amount ELSE -p.amount END), 0) AS v
+       FROM debt_payments p JOIN debts d ON d.id = p.debtId
+       WHERE p.date >= ? AND p.date < ? AND p.user = ?`,
+      [from, exclusiveTo, username],
+    );
 
-router.get("/operations", authenticate, (req, res) => {
-  const { username } = req.user;
-  const { startDate, endDate } = req.query;
-  const currentDate = new Date().toISOString().split("T")[0];
-  const finalEndDate = endDate || currentDate;
-  if (!startDate) {
-    return res
-      .status(400)
-      .json({ error: "Укажите startDate в формате YYYY-MM-DD" });
-  }
-  const query = `
-    SELECT 
-      operations.*, 
-      limits.name AS limitName, 
-      limits.amount AS limitAmount, 
-      limits.month AS limitMonth,
-      accounts.name AS accountName, 
-      accounts.month AS accountMonth
-    FROM operations
-    LEFT JOIN limits ON operations.limitId = limits.id and limits.user = ?
-    LEFT JOIN accounts ON operations.accountId = accounts.id and accounts.user = ?
-    WHERE operations.date >= ? AND operations.date < ? AND operations.user = ?
-  `;
-  db.all(
-    query,
-    [username, username, startDate, exclusiveEndDate(finalEndDate), username],
-    (err, rows) => {
-      if (err) return res.status(500).json({ error: err.message });
-      res.json(rows);
-    },
-  );
-});
+    // Непогашенный остаток долгов на конец периода
+    const outstanding = await q.all(
+      `
+      SELECT d.direction, SUM(MAX(d.amount - COALESCE(p.paid, 0), 0)) AS rest
+      FROM debts d
+      LEFT JOIN (
+        SELECT debtId, SUM(amount) AS paid FROM debt_payments
+        WHERE date < ? AND user = ? GROUP BY debtId
+      ) p ON p.debtId = d.id
+      WHERE d.date < ? AND d.user = ?
+      GROUP BY d.direction
+      `,
+      [exclusiveTo, username, exclusiveTo, username],
+    );
+    const rest = (dir) => outstanding.find((r) => r.direction === dir)?.rest || 0;
 
-router.get("/transfers", authenticate, (req, res) => {
-  const { username } = req.user;
-  const { startDate, endDate } = req.query;
-  const currentDate = new Date().toISOString().split("T")[0];
-  const finalEndDate = endDate || currentDate;
-  if (!startDate) {
-    return res
-      .status(400)
-      .json({ error: "Укажите startDate в формате YYYY-MM-DD" });
-  }
-  const query = `
-    SELECT 
-      transfers.*,
-      accounts.name AS accountName, 
-      accounts.month AS accountMonth,
-      accountsTo.name AS accountToName, 
-      accountsTo.month AS accountToMonth
-    FROM transfers
-    LEFT JOIN accounts ON transfers.accountId = accounts.id and accounts.user = ?
-    LEFT JOIN accounts accountsTo ON transfers.accountToId = accountsTo.id and accountsTo.user = ?
-    WHERE transfers.date >= ? AND transfers.date < ? AND transfers.user = ?
-  `;
-  db.all(
-    query,
-    [username, username, startDate, exclusiveEndDate(finalEndDate), username],
-    (err, rows) => {
-      if (err) return res.status(500).json({ error: err.message });
-      res.json(rows);
-    },
-  );
-});
+    const limits = await q.get(
+      `SELECT COALESCE(SUM(amount), 0) AS totalLimits FROM limits
+       WHERE month IN (${marks(months)}) AND isDeleted = 0 AND user = ?`,
+      [...months, username],
+    );
+    const accounts = await q.get(
+      `SELECT COALESCE(SUM(opening), 0) AS totalOpenings FROM accounts
+       WHERE month IN (${marks(months)}) AND isDeleted = 0 AND user = ?`,
+      [...months, username],
+    );
 
-router.get("/debts", authenticate, (req, res) => {
-  const { username } = req.user;
-  const { startDate, endDate } = req.query;
-  const currentDate = new Date().toISOString().split("T")[0];
-  const finalEndDate = endDate || currentDate;
-  if (!startDate) {
-    return res
-      .status(400)
-      .json({ error: "Укажите startDate в формате YYYY-MM-DD" });
-  }
-  const query = `
-    SELECT 
-      debts.*, 
-      accounts.name AS accountName, 
-      accounts.month AS accountMonth
-    FROM debts
-    LEFT JOIN accounts ON debts.accountId = accounts.id and accounts.user = ?
-    WHERE debts.date >= ? AND debts.date < ? AND debts.user = ?
-  `;
-  db.all(query, [username, startDate, exclusiveEndDate(finalEndDate), username], (err, rows) => {
-    if (err) return res.status(500).json({ error: err.message });
-    res.json(rows);
-  });
-});
+    return {
+      ...ops,
+      totalOpenings: accounts.totalOpenings,
+      totalLimits: limits.totalLimits,
+      // поток денег по долгам за период: входит в баланс
+      totalDebt: debtIn.v + debtPay.v,
+      // сколько я должен / сколько должны мне на конец периода
+      debtOwe: rest("borrowed"),
+      debtOwed: rest("lent"),
+    };
+  }),
+);
 
-router.post("/limits", authenticate, (req, res) => {
-  const { username } = req.user;
-  const { name, amount, month } = req.body;
-  if (!name || (!amount && amount !== 0) || !month) {
-    return res.status(400).json({ error: "Не все поля заполнены" });
-  }
-  if (
-    typeof name !== "string" ||
-    name.trim().length === 0 ||
-    name.length > 50
-  ) {
-    return res.status(400).json({ error: "Некорректное название лимита" });
-  }
-  const parsedAmount = parseFloat(amount);
-  if (isNaN(parsedAmount) || parsedAmount < 0) {
-    return res
-      .status(400)
-      .json({ error: "Сумма должна быть положительным числом" });
-  }
-  if (!/^\d{6}$/.test(month)) {
-    return res
-      .status(400)
-      .json({ error: "Неверный формат месяца (ожидается ММГГГГ)" });
-  }
-  db.run(
-    "INSERT INTO limits (name, amount, month, isDeleted, user) VALUES (?, ?, ?, 0, ?)",
-    [name.trim(), parsedAmount, month, username],
-    function (err) {
-      if (err) return res.status(500).json({ error: err.message });
-      res.json({
-        id: this.lastID,
-        name: name.trim(),
-        amount: parsedAmount,
-        month,
-        isDeleted: 0,
-      });
-    },
-  );
-});
+// ---------- Планы ----------
 
-router.put("/limits/:id", authenticate, (req, res) => {
-  const { username } = req.user;
-  const { id } = req.params;
-  const { name, amount, month } = req.body;
-  if (!id || isNaN(parseInt(id))) {
-    return res.status(400).json({ error: "Некорректный ID" });
-  }
-  if (!name || (!amount && amount !== 0) || !month) {
-    return res.status(400).json({ error: "Не все поля заполнены" });
-  }
-  if (
-    typeof name !== "string" ||
-    name.trim().length === 0 ||
-    name.length > 50
-  ) {
-    return res.status(400).json({ error: "Некорректное название лимита" });
-  }
-  const parsedAmount = parseFloat(amount);
-  if (isNaN(parsedAmount) || parsedAmount < 0) {
-    return res
-      .status(400)
-      .json({ error: "Сумма должна быть положительным числом" });
-  }
-  if (!/^\d{6}$/.test(month)) {
-    return res
-      .status(400)
-      .json({ error: "Неверный формат месяца (ожидается ММГГГГ)" });
-  }
-  db.run(
-    "UPDATE limits SET name = ?, amount = ?, month = ? WHERE id = ? AND user = ?",
-    [name.trim(), parsedAmount, month, id, username],
-    function (err) {
-      if (err) return res.status(500).json({ error: err.message });
-      if (this.changes === 0) {
-        return res.status(404).json({ error: "Лимит с таким ID не найден" });
-      }
-      res.json({
-        message: "Лимит обновлен",
-        id,
-        name: name.trim(),
-        amount: parsedAmount,
-        month,
-      });
-    },
-  );
-});
+router.get(
+  "/limits",
+  authenticate,
+  handle(async (req) => {
+    const { username } = req.user;
+    const { from, exclusiveTo, months } = period(req.query);
+    const rows = await q.all(
+      `
+      SELECT l.*, COALESCE(SUM(o.amount), 0) AS totalSpent
+      FROM limits l
+      LEFT JOIN operations o ON o.limitId = l.id AND o.type = 'expense'
+        AND o.date >= ? AND o.date < ?
+      WHERE l.month IN (${marks(months)}) AND l.isDeleted = 0 AND l.user = ?
+      GROUP BY l.id
+      `,
+      [from, exclusiveTo, ...months, username],
+    );
+    rows.sort((a, b) => parseInt(a.month) - parseInt(b.month));
+    return rows;
+  }),
+);
 
-router.delete("/limits/:id", authenticate, (req, res) => {
-  const { username } = req.user;
-  const { id } = req.params;
-  db.run(
-    "UPDATE limits SET isDeleted = 1 WHERE id = ? AND user = ?",
-    [id, username],
-    function (err) {
-      if (err) return res.status(500).json({ error: err.message });
-      res.json({ message: "Лимит удален" });
-    },
-  );
-});
+function limitBody(body) {
+  const { name, amount, month, recurring } = body;
+  if (!name || isBlank(amount) || !month) throw bad("Не все поля заполнены");
+  return {
+    name: parseName(name, "категории"),
+    amount: parseAmount(amount),
+    month: parseMonth(month),
+    recurring: recurring ? 1 : 0,
+  };
+}
 
-router.post("/accounts", authenticate, (req, res) => {
-  const { username } = req.user;
-  const { name, month, opening } = req.body;
-  if (
-    !name ||
-    !month ||
-    opening === null ||
-    opening === undefined ||
-    opening === ""
-  ) {
-    return res.status(400).json({ error: "Не все поля заполнены" });
-  }
-  if (
-    typeof name !== "string" ||
-    name.trim().length === 0 ||
-    name.length > 50
-  ) {
-    return res.status(400).json({ error: "Некорректное название счета" });
-  }
-  const openingAmount = parseFloat(opening);
-  if (isNaN(openingAmount)) {
-    return res.status(400).json({ error: "Остаток должен быть числом" });
-  }
-  if (!/^\d{6}$/.test(month)) {
-    return res
-      .status(400)
-      .json({ error: "Неверный формат месяца (ожидается ММГГГГ)" });
-  }
-  db.run(
-    "INSERT INTO accounts (name, opening, month, isDeleted, user) VALUES (?, ?, ?, 0, ?)",
-    [name.trim(), openingAmount, month, username],
-    function (err) {
-      if (err) return res.status(500).json({ error: err.message });
-      res.json({
-        id: this.lastID,
-        name: name.trim(),
-        opening: openingAmount,
-        month,
-        isDeleted: 0,
-      });
-    },
-  );
-});
+router.post(
+  "/limits",
+  authenticate,
+  handle(async (req) => {
+    const l = limitBody(req.body);
+    const r = await q.run(
+      "INSERT INTO limits (name, amount, month, recurring, isDeleted, user) VALUES (?, ?, ?, ?, 0, ?)",
+      [l.name, l.amount, l.month, l.recurring, req.user.username],
+    );
+    return { id: r.lastID, ...l, isDeleted: 0 };
+  }),
+);
 
-router.put("/accounts/:id", authenticate, (req, res) => {
-  const { username } = req.user;
-  const { id } = req.params;
-  const { name, month, opening } = req.body;
-  if (!id || isNaN(parseInt(id))) {
-    return res.status(400).json({ error: "Некорректный ID" });
-  }
-  if (
-    !name ||
-    !month ||
-    opening === null ||
-    opening === undefined ||
-    opening === ""
-  ) {
-    return res.status(400).json({ error: "Не все поля заполнены" });
-  }
-  if (
-    typeof name !== "string" ||
-    name.trim().length === 0 ||
-    name.length > 50
-  ) {
-    return res.status(400).json({ error: "Некорректное название счета" });
-  }
-  const openingAmount = parseFloat(opening);
-  if (isNaN(openingAmount)) {
-    return res.status(400).json({ error: "Остаток должен быть числом" });
-  }
-  if (!/^\d{6}$/.test(month)) {
-    return res
-      .status(400)
-      .json({ error: "Неверный формат месяца (ожидается ММГГГГ)" });
-  }
-  db.run(
-    "UPDATE accounts SET name = ?, opening = ?, month = ? WHERE id = ? AND user = ?",
-    [name.trim(), openingAmount, month, id, username],
-    function (err) {
-      if (err) return res.status(500).json({ error: err.message });
-      if (this.changes === 0) {
-        return res.status(404).json({ error: "Счет с таким ID не найден" });
-      }
-      res.json({
-        message: "Счет обновлен",
-        id,
-        name: name.trim(),
-        amount: openingAmount,
-        month,
-      });
-    },
-  );
-});
+router.put(
+  "/limits/:id",
+  authenticate,
+  handle(async (req) => {
+    const id = parseInt(req.params.id);
+    if (isNaN(id)) throw bad("Некорректный ID");
+    const l = limitBody(req.body);
+    const r = await q.run(
+      "UPDATE limits SET name = ?, amount = ?, month = ?, recurring = ? WHERE id = ? AND user = ?",
+      [l.name, l.amount, l.month, l.recurring, id, req.user.username],
+    );
+    if (r.changes === 0) throw new HttpError(404, "План с таким ID не найден");
+    return { message: "План обновлен", id, ...l };
+  }),
+);
 
-router.delete("/accounts/:id", authenticate, (req, res) => {
-  const { username } = req.user;
-  const { id } = req.params;
-  db.run(
-    "UPDATE accounts SET isDeleted = 1 WHERE id = ? AND user = ?",
-    [id, username],
-    function (err) {
-      if (err) return res.status(500).json({ error: err.message });
-      res.json({ message: "Счет удален" });
-    },
-  );
-});
+router.delete(
+  "/limits/:id",
+  authenticate,
+  handle(async (req) => {
+    await q.run("UPDATE limits SET isDeleted = 1 WHERE id = ? AND user = ?", [
+      req.params.id,
+      req.user.username,
+    ]);
+    return { message: "План удален" };
+  }),
+);
 
-router.post("/operations", authenticate, (req, res) => {
-  const { username } = req.user;
-  const { type, category, limitId, accountId, amount, date, comment } =
-    req.body;
-  let createdDate = date;
-  if (!type || (!amount && amount !== 0) || !accountId) {
-    return res
-      .status(400)
-      .json({ error: "Не все обязательные поля заполнены" });
+// ---------- Счета ----------
+
+router.get(
+  "/accounts",
+  authenticate,
+  handle(async (req) => {
+    const { from, exclusiveTo, months } = period(req.query);
+    return accountsWithBalance(req.user.username, months, from, exclusiveTo);
+  }),
+);
+
+function accountBody(body) {
+  const { name, month, opening } = body;
+  if (!name || !month || isBlank(opening)) throw bad("Не все поля заполнены");
+  const n = parseFloat(opening);
+  if (isNaN(n)) throw bad("Остаток должен быть числом");
+  return { name: parseName(name, "счета"), month: parseMonth(month), opening: n };
+}
+
+router.post(
+  "/accounts",
+  authenticate,
+  handle(async (req) => {
+    const a = accountBody(req.body);
+    const r = await q.run(
+      "INSERT INTO accounts (name, opening, month, isDeleted, user) VALUES (?, ?, ?, 0, ?)",
+      [a.name, a.opening, a.month, req.user.username],
+    );
+    return { id: r.lastID, ...a, isDeleted: 0 };
+  }),
+);
+
+router.put(
+  "/accounts/:id",
+  authenticate,
+  handle(async (req) => {
+    const id = parseInt(req.params.id);
+    if (isNaN(id)) throw bad("Некорректный ID");
+    const a = accountBody(req.body);
+    const r = await q.run(
+      "UPDATE accounts SET name = ?, opening = ?, month = ? WHERE id = ? AND user = ?",
+      [a.name, a.opening, a.month, id, req.user.username],
+    );
+    if (r.changes === 0) throw new HttpError(404, "Счет с таким ID не найден");
+    return { message: "Счет обновлен", id, ...a };
+  }),
+);
+
+router.delete(
+  "/accounts/:id",
+  authenticate,
+  handle(async (req) => {
+    await q.run("UPDATE accounts SET isDeleted = 1 WHERE id = ? AND user = ?", [
+      req.params.id,
+      req.user.username,
+    ]);
+    return { message: "Счет удален" };
+  }),
+);
+
+// ---------- Операции (доходы, расходы, поступления) ----------
+
+router.get(
+  "/operations",
+  authenticate,
+  handle(async (req) => {
+    const { username } = req.user;
+    const { from, exclusiveTo } = period(req.query);
+    return q.all(
+      `
+      SELECT
+        operations.*,
+        limits.name AS limitName,
+        limits.amount AS limitAmount,
+        limits.month AS limitMonth,
+        accounts.name AS accountName,
+        accounts.month AS accountMonth
+      FROM operations
+      LEFT JOIN limits ON operations.limitId = limits.id AND limits.user = ?
+      LEFT JOIN accounts ON operations.accountId = accounts.id AND accounts.user = ?
+      WHERE operations.date >= ? AND operations.date < ? AND operations.user = ?
+      `,
+      [username, username, from, exclusiveTo, username],
+    );
+  }),
+);
+
+const OPERATION_TYPES = ["income", "expense", "inflow"];
+
+function operationBody(body, { dateRequired }) {
+  const { type, category, limitId, accountId, amount, date, comment } = body;
+  if (!type || isBlank(amount) || !accountId) {
+    throw bad("Не все обязательные поля заполнены");
   }
-  if (type !== "income" && type !== "expense") {
-    return res.status(400).json({
-      error: "Некорректный тип операции (ожидается 'income' или 'expense')",
-    });
+  if (!OPERATION_TYPES.includes(type)) {
+    throw bad("Некорректный тип операции (ожидается 'income', 'expense' или 'inflow')");
   }
-  if (
-    type === "income" &&
-    (!category || typeof category !== "string" || category.trim().length === 0)
-  ) {
-    return res
-      .status(400)
-      .json({ error: "Для доходов необходимо указать категорию" });
+  const cat = typeof category === "string" ? category.trim() : "";
+  if (type === "income" && !cat) {
+    throw bad("Для доходов необходимо указать категорию");
   }
   if (type === "expense" && (!limitId || isNaN(parseInt(limitId)))) {
-    return res
-      .status(400)
-      .json({ error: "Для расходов необходимо указать корректный limitId" });
+    throw bad("Для расходов необходимо указать категорию");
   }
-  const parsedAmount = parseFloat(amount);
-  if (isNaN(parsedAmount) || parsedAmount < 0) {
-    return res
-      .status(400)
-      .json({ error: "Сумма должна быть положительным числом" });
-  }
-  const currentDate = new Date().toISOString().slice(0, 19).replace("T", " "); // Получаем текущую дату в нужном формате
-  if (!date) {
-    createdDate = currentDate;
-  } else if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(date)) {
-    return res.status(400).json({
-      error:
-        "Некорректный формат даты (ожидается ГГГГ-ММ-ДДTHH:MM или ГГГГ-ММ-ДДTHH:MM:SS)",
-    });
-  }
-  const trimmedComment = comment ? comment.trim() : "";
-  if (trimmedComment.length > 255) {
-    return res
-      .status(400)
-      .json({ error: "Комментарий слишком длинный (максимум 255 символов)" });
-  }
-  db.run(
-    "INSERT INTO operations (type, category, limitId, accountId, amount, date, comment, user) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-    [
-      type,
-      category || null,
-      limitId || null,
-      accountId,
-      parsedAmount,
-      createdDate,
-      trimmedComment,
-      username,
-    ],
-    function (err) {
-      if (err) return res.status(500).json({ error: err.message });
-      res.json({
-        id: this.lastID,
-        type,
-        category: category || null,
-        limitId: limitId || null,
-        accountId,
-        amount: parsedAmount,
-        date: createdDate,
-        comment: trimmedComment,
-      });
-    },
-  );
-});
-
-router.post("/transfers", authenticate, (req, res) => {
-  const { username } = req.user;
-  const { accountId, accountToId, amount, date, comment } = req.body;
-  let createdDate = date;
-  if (!accountToId || (!amount && amount !== 0) || !accountId) {
-    return res
-      .status(400)
-      .json({ error: "Не все обязательные поля заполнены" });
-  }
-  const parsedAmount = parseFloat(amount);
-  if (isNaN(parsedAmount) || parsedAmount < 0) {
-    return res
-      .status(400)
-      .json({ error: "Сумма должна быть положительным числом" });
-  }
-  const currentDate = new Date().toISOString().slice(0, 19).replace("T", " "); // Получаем текущую дату в нужном формате
-  if (!date) {
-    createdDate = currentDate;
-  } else if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(date)) {
-    return res.status(400).json({
-      error:
-        "Некорректный формат даты (ожидается ГГГГ-ММ-ДДTHH:MM или ГГГГ-ММ-ДДTHH:MM:SS)",
-    });
-  }
-  const trimmedComment = comment ? comment.trim() : "";
-  if (trimmedComment.length > 255) {
-    return res
-      .status(400)
-      .json({ error: "Комментарий слишком длинный (максимум 255 символов)" });
-  }
-  db.run(
-    "INSERT INTO transfers (accountId, accountToId, amount, date, comment, user) VALUES (?, ?, ?, ?, ?, ?)",
-    [
-      accountId,
-      accountToId,
-      parsedAmount,
-      createdDate,
-      trimmedComment,
-      username,
-    ],
-    function (err) {
-      if (err) return res.status(500).json({ error: err.message });
-      res.json({
-        id: this.lastID,
-        accountId,
-        accountToId,
-        amount: parsedAmount,
-        date: createdDate,
-        comment: trimmedComment,
-      });
-    },
-  );
-});
-
-router.post("/debts", authenticate, (req, res) => {
-  const { username } = req.user;
-  const {
-    debtFrom,
-    paid = 0,
-    direction = "borrowed",
+  return {
+    type,
+    category: type === "expense" ? null : cat || null,
+    limitId: type === "expense" ? limitId : null,
     accountId,
-    amount,
-    date,
-    comment,
-  } = req.body;
-  let createdDate = date;
+    amount: parseAmount(amount),
+    date: parseDateTime(date, { required: dateRequired }),
+    comment: parseComment(comment),
+  };
+}
+
+router.post(
+  "/operations",
+  authenticate,
+  handle(async (req) => {
+    const o = operationBody(req.body, { dateRequired: false });
+    const r = await q.run(
+      "INSERT INTO operations (type, category, limitId, accountId, amount, date, comment, user) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      [o.type, o.category, o.limitId, o.accountId, o.amount, o.date, o.comment, req.user.username],
+    );
+    return { id: r.lastID, ...o };
+  }),
+);
+
+router.put(
+  "/operations/:id",
+  authenticate,
+  handle(async (req) => {
+    const id = parseInt(req.params.id);
+    if (isNaN(id)) throw bad("Некорректный ID операции");
+    const o = operationBody(req.body, { dateRequired: true });
+    const r = await q.run(
+      "UPDATE operations SET type = ?, category = ?, limitId = ?, accountId = ?, amount = ?, date = ?, comment = ? WHERE id = ? AND user = ?",
+      [o.type, o.category, o.limitId, o.accountId, o.amount, o.date, o.comment, id, req.user.username],
+    );
+    if (r.changes === 0) throw new HttpError(404, "Операция не найдена");
+    return { message: "Операция обновлена" };
+  }),
+);
+
+router.delete(
+  "/operations/:id",
+  authenticate,
+  handle(async (req) => {
+    await q.run("DELETE FROM operations WHERE id = ? AND user = ?", [
+      req.params.id,
+      req.user.username,
+    ]);
+    return { message: "Операция удалена" };
+  }),
+);
+
+// ---------- Переводы ----------
+
+router.get(
+  "/transfers",
+  authenticate,
+  handle(async (req) => {
+    const { username } = req.user;
+    const { from, exclusiveTo } = period(req.query);
+    return q.all(
+      `
+      SELECT
+        transfers.*,
+        accounts.name AS accountName,
+        accounts.month AS accountMonth,
+        accountsTo.name AS accountToName,
+        accountsTo.month AS accountToMonth
+      FROM transfers
+      LEFT JOIN accounts ON transfers.accountId = accounts.id AND accounts.user = ?
+      LEFT JOIN accounts accountsTo ON transfers.accountToId = accountsTo.id AND accountsTo.user = ?
+      WHERE transfers.date >= ? AND transfers.date < ? AND transfers.user = ?
+      `,
+      [username, username, from, exclusiveTo, username],
+    );
+  }),
+);
+
+function transferBody(body, { dateRequired }) {
+  const { accountId, accountToId, amount, date, comment } = body;
+  if (!accountId || !accountToId || isBlank(amount)) {
+    throw bad("Не все обязательные поля заполнены");
+  }
+  return {
+    accountId,
+    accountToId,
+    amount: parseAmount(amount),
+    date: parseDateTime(date, { required: dateRequired }),
+    comment: parseComment(comment),
+  };
+}
+
+router.post(
+  "/transfers",
+  authenticate,
+  handle(async (req) => {
+    const t = transferBody(req.body, { dateRequired: false });
+    const r = await q.run(
+      "INSERT INTO transfers (accountId, accountToId, amount, date, comment, user) VALUES (?, ?, ?, ?, ?, ?)",
+      [t.accountId, t.accountToId, t.amount, t.date, t.comment, req.user.username],
+    );
+    return { id: r.lastID, ...t };
+  }),
+);
+
+router.put(
+  "/transfers/:id",
+  authenticate,
+  handle(async (req) => {
+    const id = parseInt(req.params.id);
+    if (isNaN(id)) throw bad("Некорректный ID операции");
+    const t = transferBody(req.body, { dateRequired: true });
+    const r = await q.run(
+      "UPDATE transfers SET accountToId = ?, accountId = ?, amount = ?, date = ?, comment = ? WHERE id = ? AND user = ?",
+      [t.accountToId, t.accountId, t.amount, t.date, t.comment, id, req.user.username],
+    );
+    if (r.changes === 0) throw new HttpError(404, "Операция не найдена");
+    return { message: "Операция обновлена" };
+  }),
+);
+
+router.delete(
+  "/transfers/:id",
+  authenticate,
+  handle(async (req) => {
+    await q.run("DELETE FROM transfers WHERE id = ? AND user = ?", [
+      req.params.id,
+      req.user.username,
+    ]);
+    return { message: "Операция удалена" };
+  }),
+);
+
+// ---------- Долги ----------
+
+// Долги периода + непогашенные долги прошлых периодов (переносятся сами).
+// remaining — остаток на конец периода, payments — все погашения долга.
+router.get(
+  "/debts",
+  authenticate,
+  handle(async (req) => {
+    const { username } = req.user;
+    const { from, exclusiveTo } = period(req.query);
+    const debts = await q.all(
+      `
+      SELECT
+        d.*,
+        a.name AS accountName,
+        a.month AS accountMonth,
+        COALESCE(pt.paid, 0) AS paidTotal,
+        COALESCE(pb.paid, 0) AS paidBefore
+      FROM debts d
+      LEFT JOIN accounts a ON d.accountId = a.id AND a.user = ?
+      LEFT JOIN (
+        SELECT debtId, SUM(amount) AS paid FROM debt_payments
+        WHERE date < ? AND user = ? GROUP BY debtId
+      ) pt ON pt.debtId = d.id
+      LEFT JOIN (
+        SELECT debtId, SUM(amount) AS paid FROM debt_payments
+        WHERE date < ? AND user = ? GROUP BY debtId
+      ) pb ON pb.debtId = d.id
+      WHERE d.user = ? AND d.date < ?
+        AND (d.date >= ? OR d.amount - COALESCE(pb.paid, 0) > 0.005)
+      `,
+      [username, exclusiveTo, username, from, username, username, exclusiveTo, from],
+    );
+    if (debts.length === 0) return [];
+
+    const ids = debts.map((d) => d.id);
+    const payments = await q.all(
+      `
+      SELECT p.*, a.name AS accountName
+      FROM debt_payments p
+      LEFT JOIN accounts a ON p.accountId = a.id AND a.user = ?
+      WHERE p.user = ? AND p.debtId IN (${marks(ids)})
+      ORDER BY p.date, p.id
+      `,
+      [username, username, ...ids],
+    );
+
+    return debts.map((d) => {
+      const remaining = Math.max(0, Math.round((d.amount - d.paidTotal) * 100) / 100);
+      return {
+        ...d,
+        remaining,
+        paid: remaining <= 0.005 ? 1 : 0,
+        carried: d.date < from ? 1 : 0,
+        payments: payments.filter((p) => p.debtId === d.id),
+      };
+    });
+  }),
+);
+
+function debtBody(body, { dateRequired }) {
+  const { debtFrom, direction = "borrowed", accountId, amount, date, comment } = body;
   if (
-    (!amount && amount !== 0) ||
+    isBlank(amount) ||
     !accountId ||
-    !debtFrom ||
     typeof debtFrom !== "string" ||
     debtFrom.trim().length === 0 ||
-    ![0, 1].includes(paid) ||
     !["borrowed", "lent"].includes(direction)
   ) {
-    return res
-      .status(400)
-      .json({ error: "Не все обязательные поля заполнены" });
+    throw bad("Не все обязательные поля заполнены");
   }
-  const parsedAmount = parseFloat(amount);
-  if (isNaN(parsedAmount) || parsedAmount < 0) {
-    return res
-      .status(400)
-      .json({ error: "Сумма должна быть положительным числом" });
-  }
-  const currentDate = new Date().toISOString().slice(0, 19).replace("T", " "); // Получаем текущую дату в нужном формате
-  if (!date) {
-    createdDate = currentDate;
-  } else if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(date)) {
-    return res.status(400).json({
-      error:
-        "Некорректный формат даты (ожидается ГГГГ-ММ-ДДTHH:MM или ГГГГ-ММ-ДДTHH:MM:SS)",
-    });
-  }
-  const trimmedComment = comment ? comment.trim() : "";
-  if (trimmedComment.length > 255) {
-    return res
-      .status(400)
-      .json({ error: "Комментарий слишком длинный (максимум 255 символов)" });
-  }
-  db.run(
-    "INSERT INTO debts (paid, direction, debtFrom, accountId, amount, date, comment, user) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-    [
-      paid,
-      direction,
-      debtFrom,
-      accountId,
-      parsedAmount,
-      createdDate.replace("T", " "),
-      trimmedComment,
-      username,
-    ],
-    function (err) {
-      if (err) return res.status(500).json({ error: err.message });
-      res.json({
-        id: this.lastID,
-        paid,
-        direction,
-        debtFrom,
-        accountId,
-        amount: parsedAmount,
-        date: createdDate,
-        comment: trimmedComment,
-      });
-    },
-  );
-});
-
-router.put("/operations/:id", authenticate, (req, res) => {
-  const { username } = req.user;
-  const { id } = req.params;
-  const { type, category, limitId, accountId, amount, date, comment } =
-    req.body;
-  if (!id || isNaN(parseInt(id))) {
-    return res.status(400).json({ error: "Некорректный ID операции" });
-  }
-  if (!type || (!amount && amount !== 0) || !date || !accountId) {
-    return res
-      .status(400)
-      .json({ error: "Не все обязательные поля заполнены" });
-  }
-  if (type !== "income" && type !== "expense") {
-    return res.status(400).json({
-      error: "Некорректный тип операции (ожидается 'income' или 'expense')",
-    });
-  }
-  if (
-    type === "income" &&
-    (!category || typeof category !== "string" || category.trim().length === 0)
-  ) {
-    return res
-      .status(400)
-      .json({ error: "Для доходов необходимо указать категорию" });
-  }
-  if (type === "expense" && (!limitId || isNaN(parseInt(limitId)))) {
-    return res
-      .status(400)
-      .json({ error: "Для расходов необходимо указать корректный limitId" });
-  }
-  const parsedAmount = parseFloat(amount);
-  if (isNaN(parsedAmount) || parsedAmount < 0) {
-    return res
-      .status(400)
-      .json({ error: "Сумма должна быть положительным числом" });
-  }
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(date)) {
-    return res.status(400).json({
-      error:
-        "Некорректный формат даты (ожидается ГГГГ-ММ-ДДTHH:MM или ГГГГ-ММ-ДДTHH:MM:SS)",
-    });
-  }
-  const trimmedComment = comment ? comment.trim() : "";
-  if (trimmedComment.length > 255) {
-    return res
-      .status(400)
-      .json({ error: "Комментарий слишком длинный (максимум 255 символов)" });
-  }
-  db.run(
-    "UPDATE operations SET type = ?, category = ?, limitId = ?, accountId = ?, amount = ?, date = ?, comment = ? WHERE id = ? AND user = ?",
-    [
-      type,
-      category || null,
-      limitId || null,
-      accountId,
-      parsedAmount,
-      date.replace("T", " "),
-      trimmedComment,
-      id,
-      username,
-    ],
-    function (err) {
-      if (err) return res.status(500).json({ error: err.message });
-      if (this.changes === 0) {
-        return res.status(404).json({ error: "Операция не найдена" });
-      }
-      res.json({ message: "Операция обновлена" });
-    },
-  );
-});
-
-router.put("/transfers/:id", authenticate, (req, res) => {
-  const { username } = req.user;
-  const { id } = req.params;
-  const { accountToId, accountId, amount, date, comment } = req.body;
-  if (!id || isNaN(parseInt(id))) {
-    return res.status(400).json({ error: "Некорректный ID операции" });
-  }
-  if ((!amount && amount !== 0) || !date || !accountId || !accountToId) {
-    return res
-      .status(400)
-      .json({ error: "Не все обязательные поля заполнены" });
-  }
-  const parsedAmount = parseFloat(amount);
-  if (isNaN(parsedAmount) || parsedAmount < 0) {
-    return res
-      .status(400)
-      .json({ error: "Сумма должна быть положительным числом" });
-  }
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(date)) {
-    return res.status(400).json({
-      error:
-        "Некорректный формат даты (ожидается ГГГГ-ММ-ДДTHH:MM или ГГГГ-ММ-ДДTHH:MM:SS)",
-    });
-  }
-  const trimmedComment = comment ? comment.trim() : "";
-  if (trimmedComment.length > 255) {
-    return res
-      .status(400)
-      .json({ error: "Комментарий слишком длинный (максимум 255 символов)" });
-  }
-  db.run(
-    "UPDATE transfers SET accountToId = ?, accountId = ?, amount = ?, date = ?, comment = ? WHERE id = ? AND user = ?",
-    [
-      accountToId,
-      accountId,
-      parsedAmount,
-      date.replace("T", " "),
-      trimmedComment,
-      id,
-      username,
-    ],
-    function (err) {
-      if (err) return res.status(500).json({ error: err.message });
-      if (this.changes === 0) {
-        return res.status(404).json({ error: "Операция не найдена" });
-      }
-      res.json({ message: "Операция обновлена" });
-    },
-  );
-});
-
-router.put("/debts/:id", authenticate, (req, res) => {
-  const { username } = req.user;
-  const { id } = req.params;
-  const {
-    paid = 0,
-    direction = "borrowed",
-    debtFrom,
+  return {
+    debtFrom: debtFrom.trim(),
+    direction,
     accountId,
-    amount,
-    date,
-    comment,
-  } = req.body;
-  if (!id || isNaN(parseInt(id))) {
-    return res.status(400).json({ error: "Некорректный ID операции" });
+    amount: parseAmount(amount),
+    date: parseDateTime(date, { required: dateRequired }),
+    comment: parseComment(comment),
+  };
+}
+
+router.post(
+  "/debts",
+  authenticate,
+  handle(async (req) => {
+    const d = debtBody(req.body, { dateRequired: false });
+    const r = await q.run(
+      "INSERT INTO debts (paid, direction, debtFrom, accountId, amount, date, comment, user) VALUES (0, ?, ?, ?, ?, ?, ?, ?)",
+      [d.direction, d.debtFrom, d.accountId, d.amount, d.date, d.comment, req.user.username],
+    );
+    return { id: r.lastID, ...d };
+  }),
+);
+
+router.put(
+  "/debts/:id",
+  authenticate,
+  handle(async (req) => {
+    const id = parseInt(req.params.id);
+    if (isNaN(id)) throw bad("Некорректный ID операции");
+    const d = debtBody(req.body, { dateRequired: true });
+    const r = await q.run(
+      "UPDATE debts SET direction = ?, debtFrom = ?, accountId = ?, amount = ?, date = ?, comment = ? WHERE id = ? AND user = ?",
+      [d.direction, d.debtFrom, d.accountId, d.amount, d.date, d.comment, id, req.user.username],
+    );
+    if (r.changes === 0) throw new HttpError(404, "Операция не найдена");
+    return { message: "Операция обновлена" };
+  }),
+);
+
+router.delete(
+  "/debts/:id",
+  authenticate,
+  handle(async (req) => {
+    const { username } = req.user;
+    await q.run("DELETE FROM debt_payments WHERE debtId = ? AND user = ?", [req.params.id, username]);
+    await q.run("DELETE FROM debts WHERE id = ? AND user = ?", [req.params.id, username]);
+    return { message: "Операция удалена" };
+  }),
+);
+
+// ---------- Погашения долгов ----------
+
+// Погашения за период — для списка операций
+router.get(
+  "/debt-payments",
+  authenticate,
+  handle(async (req) => {
+    const { username } = req.user;
+    const { from, exclusiveTo } = period(req.query);
+    return q.all(
+      `
+      SELECT p.*, a.name AS accountName, d.debtFrom, d.direction, d.amount AS debtAmount
+      FROM debt_payments p
+      JOIN debts d ON d.id = p.debtId AND d.user = ?
+      LEFT JOIN accounts a ON p.accountId = a.id AND a.user = ?
+      WHERE p.date >= ? AND p.date < ? AND p.user = ?
+      `,
+      [username, username, from, exclusiveTo, username],
+    );
+  }),
+);
+
+async function checkPayment(username, debtId, amount, excludePaymentId = null) {
+  const debt = await q.get("SELECT * FROM debts WHERE id = ? AND user = ?", [debtId, username]);
+  if (!debt) throw new HttpError(404, "Долг не найден");
+  const { paid } = await q.get(
+    "SELECT COALESCE(SUM(amount), 0) AS paid FROM debt_payments WHERE debtId = ? AND user = ? AND id IS NOT ?",
+    [debtId, username, excludePaymentId],
+  );
+  const left = Math.round((debt.amount - paid) * 100) / 100;
+  if (amount - left > 0.005) {
+    throw bad(`Сумма больше остатка долга (${left.toLocaleString("ru-RU")} ₸)`);
   }
-  if (
-    (!amount && amount !== 0) ||
-    !date ||
-    !accountId ||
-    !debtFrom ||
-    typeof debtFrom !== "string" ||
-    debtFrom.trim().length === 0 ||
-    ![0, 1].includes(paid) ||
-    !["borrowed", "lent"].includes(direction)
-  ) {
-    return res
-      .status(400)
-      .json({ error: "Не все обязательные поля заполнены" });
-  }
-  const parsedAmount = parseFloat(amount);
-  if (isNaN(parsedAmount) || parsedAmount < 0) {
-    return res
-      .status(400)
-      .json({ error: "Сумма должна быть положительным числом" });
-  }
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(date)) {
-    return res.status(400).json({
-      error:
-        "Некорректный формат даты (ожидается ГГГГ-ММ-ДДTHH:MM или ГГГГ-ММ-ДДTHH:MM:SS)",
-    });
-  }
-  const trimmedComment = comment ? comment.trim() : "";
-  if (trimmedComment.length > 255) {
-    return res
-      .status(400)
-      .json({ error: "Комментарий слишком длинный (максимум 255 символов)" });
-  }
-  db.run(
-    "UPDATE debts SET paid = ?, direction = ?, debtFrom = ?, accountId = ?, amount = ?, date = ?, comment = ? WHERE id = ? AND user = ?",
-    [
-      paid,
-      direction,
-      debtFrom,
-      accountId,
-      parsedAmount,
-      date.replace("T", " "),
-      trimmedComment,
-      id,
-      username,
-    ],
-    function (err) {
-      if (err) return res.status(500).json({ error: err.message });
-      if (this.changes === 0) {
-        return res.status(404).json({ error: "Операция не найдена" });
+}
+
+function paymentBody(body, { dateRequired }) {
+  const { accountId, amount, date, comment } = body;
+  if (!accountId || isBlank(amount)) throw bad("Не все обязательные поля заполнены");
+  return {
+    accountId,
+    amount: parseAmount(amount, { positive: true }),
+    date: parseDateTime(date, { required: dateRequired }),
+    comment: parseComment(comment),
+  };
+}
+
+router.post(
+  "/debts/:id/payments",
+  authenticate,
+  handle(async (req) => {
+    const { username } = req.user;
+    const debtId = parseInt(req.params.id);
+    if (isNaN(debtId)) throw bad("Некорректный ID долга");
+    const p = paymentBody(req.body, { dateRequired: false });
+    await checkPayment(username, debtId, p.amount);
+    const r = await q.run(
+      "INSERT INTO debt_payments (debtId, accountId, amount, date, comment, user) VALUES (?, ?, ?, ?, ?, ?)",
+      [debtId, p.accountId, p.amount, p.date, p.comment, username],
+    );
+    return { id: r.lastID, debtId, ...p };
+  }),
+);
+
+router.put(
+  "/debt-payments/:id",
+  authenticate,
+  handle(async (req) => {
+    const { username } = req.user;
+    const id = parseInt(req.params.id);
+    if (isNaN(id)) throw bad("Некорректный ID погашения");
+    const existing = await q.get("SELECT * FROM debt_payments WHERE id = ? AND user = ?", [id, username]);
+    if (!existing) throw new HttpError(404, "Погашение не найдено");
+    const p = paymentBody(req.body, { dateRequired: true });
+    await checkPayment(username, existing.debtId, p.amount, id);
+    await q.run(
+      "UPDATE debt_payments SET accountId = ?, amount = ?, date = ?, comment = ? WHERE id = ? AND user = ?",
+      [p.accountId, p.amount, p.date, p.comment, id, username],
+    );
+    return { message: "Погашение обновлено" };
+  }),
+);
+
+router.delete(
+  "/debt-payments/:id",
+  authenticate,
+  handle(async (req) => {
+    await q.run("DELETE FROM debt_payments WHERE id = ? AND user = ?", [
+      req.params.id,
+      req.user.username,
+    ]);
+    return { message: "Погашение удалено" };
+  }),
+);
+
+// ---------- Перенос месяца ----------
+
+// Что будет перенесено из месяца month (MMYYYY) в следующий
+async function rolloverPlan(username, month) {
+  const { from, to, next } = monthRange(month);
+  const accounts = await accountsWithBalance(username, [month], from, to);
+  const targetAccounts = await q.all(
+    "SELECT * FROM accounts WHERE month = ? AND isDeleted = 0 AND user = ?",
+    [next, username],
+  );
+  const plans = await q.all(
+    "SELECT * FROM limits WHERE month = ? AND isDeleted = 0 AND recurring = 1 AND user = ? ORDER BY id",
+    [month, username],
+  );
+  const targetPlans = await q.all(
+    "SELECT * FROM limits WHERE month = ? AND isDeleted = 0 AND user = ?",
+    [next, username],
+  );
+  const key = (s) => s.trim().toLowerCase();
+
+  return {
+    month,
+    next,
+    accounts: accounts.map((a) => {
+      const target = targetAccounts.find((t) => key(t.name) === key(a.name));
+      return {
+        id: a.id,
+        name: a.name,
+        closing: Math.round((a.opening + a.balanceDiff) * 100) / 100,
+        targetId: target?.id ?? null,
+        targetOpening: target?.opening ?? null,
+      };
+    }),
+    plans: plans.map((p) => ({
+      id: p.id,
+      name: p.name,
+      amount: p.amount,
+      exists: targetPlans.some((t) => key(t.name) === key(p.name)),
+    })),
+  };
+}
+
+router.get(
+  "/rollover",
+  authenticate,
+  handle(async (req) => rolloverPlan(req.user.username, parseMonth(req.query.month))),
+);
+
+router.post(
+  "/rollover",
+  authenticate,
+  handle(async (req) => {
+    const { username } = req.user;
+    const month = parseMonth(req.body.month);
+    // accountIds / planIds — что именно переносить (по умолчанию всё)
+    const pick = (ids) => (item) => !Array.isArray(ids) || ids.includes(item.id);
+    const plan = await rolloverPlan(username, month);
+    const accounts = plan.accounts.filter(pick(req.body.accountIds));
+    const plans = plan.plans.filter(pick(req.body.planIds));
+    const result = { createdAccounts: 0, updatedAccounts: 0, createdPlans: 0 };
+
+    await q.exec("BEGIN");
+    try {
+      for (const a of accounts) {
+        if (a.targetId) {
+          await q.run("UPDATE accounts SET opening = ? WHERE id = ? AND user = ?", [
+            a.closing,
+            a.targetId,
+            username,
+          ]);
+          result.updatedAccounts++;
+        } else {
+          await q.run(
+            "INSERT INTO accounts (name, opening, month, isDeleted, user) VALUES (?, ?, ?, 0, ?)",
+            [a.name, a.closing, plan.next, username],
+          );
+          result.createdAccounts++;
+        }
       }
-      res.json({ message: "Операция обновлена" });
-    },
-  );
-});
-
-router.delete("/operations/:id", authenticate, (req, res) => {
-  const { username } = req.user;
-  const { id } = req.params;
-  db.run(
-    "DELETE FROM operations WHERE id = ? AND user = ?",
-    [id, username],
-    function (err) {
-      if (err) return res.status(500).json({ error: err.message });
-      res.json({ message: "Операция удалена" });
-    },
-  );
-});
-
-router.delete("/transfers/:id", authenticate, (req, res) => {
-  const { username } = req.user;
-  const { id } = req.params;
-  db.run(
-    "DELETE FROM transfers WHERE id = ? AND user = ?",
-    [id, username],
-    function (err) {
-      if (err) return res.status(500).json({ error: err.message });
-      res.json({ message: "Операция удалена" });
-    },
-  );
-});
-
-router.delete("/debts/:id", authenticate, (req, res) => {
-  const { username } = req.user;
-  const { id } = req.params;
-  db.run(
-    "DELETE FROM debts WHERE id = ? AND user = ?",
-    [id, username],
-    function (err) {
-      if (err) return res.status(500).json({ error: err.message });
-      res.json({ message: "Операция удалена" });
-    },
-  );
-});
+      for (const p of plans) {
+        if (p.exists) continue;
+        await q.run(
+          "INSERT INTO limits (name, amount, month, recurring, isDeleted, user) VALUES (?, ?, ?, 1, 0, ?)",
+          [p.name, p.amount, plan.next, username],
+        );
+        result.createdPlans++;
+      }
+      await q.exec("COMMIT");
+    } catch (e) {
+      await q.exec("ROLLBACK").catch(() => {});
+      throw e;
+    }
+    return { ...result, next: plan.next };
+  }),
+);
 
 app.use("/api", router);
 
 const PORT = Number(process.env.PORT) || 4242;
 const HOST = process.env.HOST || "0.0.0.0";
-app.listen(PORT, HOST, () =>
-  console.log(`Сервис запущен: http://localhost:${PORT}`),
-);
+
+ready
+  .then(() =>
+    app.listen(PORT, HOST, () =>
+      console.log(`Сервис запущен: http://localhost:${PORT}`),
+    ),
+  )
+  .catch((e) => {
+    console.error("Не удалось подготовить БД:", e);
+    process.exit(1);
+  });

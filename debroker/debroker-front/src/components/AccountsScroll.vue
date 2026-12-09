@@ -4,21 +4,29 @@
       <h3>Счета</h3>
       <div class="sec-actions">
         <button
+          v-if="accounts.length"
+          class="ghost-btn"
+          title="Перенести остатки в следующий месяц"
+          @click="emit('rollover')"
+        >
+          <Ic name="forward" :size="18" />
+        </button>
+        <button
           class="ghost-btn"
           title="Вид"
           @click="viewMode = viewMode === 'list' ? 'scroll' : 'list'"
         >
           <Ic :name="viewMode === 'scroll' ? 'list' : 'grid'" :size="18" />
         </button>
-        <button class="ghost-btn" title="Добавить счёт" @click="setModalOpen(null)">
+        <button class="ghost-btn dark" title="Добавить счёт" @click="setModalOpen(null)">
           <Ic name="plus" :size="20" />
         </button>
       </div>
     </div>
 
     <template v-if="viewMode === 'list'">
-      <div v-if="!accounts.length" class="empty">Нет счетов</div>
-      <template v-else>
+      <div v-if="!accounts.length" class="empty panel">Нет счетов</div>
+      <div v-else class="panel list-panel">
         <div class="sort-row">
           <n-select :options="sortFields" v-model:value="sortField" size="small" />
           <button
@@ -43,7 +51,7 @@
             <div class="num acc-row-bal">{{ fmtMoney(acc.opening + acc.balanceDiff) }}</div>
           </div>
         </div>
-      </template>
+      </div>
     </template>
 
     <div v-else class="cards">
@@ -104,7 +112,7 @@ import {
   fmtMoney,
 } from "../utils";
 
-const emit = defineEmits(["setModalOpen"]);
+const emit = defineEmits(["setModalOpen", "rollover"]);
 
 const props = defineProps({
   accounts: {
@@ -161,8 +169,8 @@ const sortedAccounts = computed(() => {
   display: flex;
   gap: 14px;
   overflow-x: auto;
-  margin: 0 -20px;
-  padding: 6px 20px 26px;
+  margin: 0 -16px;
+  padding: 6px 16px 26px;
   scrollbar-width: none;
 }
 .cards::-webkit-scrollbar {
@@ -302,8 +310,8 @@ const sortedAccounts = computed(() => {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  color: var(--muted);
-  background: transparent;
+  color: var(--ink-2);
+  background: rgba(255, 255, 255, 0.5);
   border: 1.5px dashed var(--line-strong);
   box-shadow: none;
   font-size: 13px;
@@ -330,15 +338,15 @@ const sortedAccounts = computed(() => {
   flex: 1;
   min-width: 0;
 }
-.rows {
-  border-top: 1px solid var(--line);
+.list-panel {
+  padding-bottom: 4px;
 }
 .acc-row {
   display: flex;
   align-items: center;
   gap: 12px;
   padding: 12px 0;
-  border-bottom: 1px solid var(--line);
+  border-top: 1px solid var(--line-soft);
   cursor: pointer;
 }
 .dot {
@@ -352,7 +360,7 @@ const sortedAccounts = computed(() => {
   min-width: 0;
 }
 .acc-row-name {
-  font-weight: 600;
+  font-weight: 700;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -362,7 +370,7 @@ const sortedAccounts = computed(() => {
   color: var(--muted);
 }
 .acc-row-bal {
-  font-weight: 600;
+  font-weight: 800;
 }
 .empty {
   padding: 24px 0;

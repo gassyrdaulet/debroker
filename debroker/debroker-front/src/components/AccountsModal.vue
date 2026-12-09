@@ -2,32 +2,51 @@
   <n-modal v-model:show="show" :mask-closable="false">
     <n-card
       class="modal"
-      :title="account ? 'Редактировать счет' : 'Создать счет'"
+      :title="account ? 'Редактировать счёт' : 'Новый счёт'"
       closable
       @close="close"
     >
-      <n-space vertical size="large">
-        <n-input v-model:value="name" placeholder="Название счета" />
+      <div class="form">
+        <label class="fld">
+          <span>Название</span>
+          <n-input v-model:value="name" placeholder="Например, Kaspi Gold" />
+        </label>
 
-        <n-input-number
-          v-model:value="balance"
-          placeholder="Начальный баланс"
-          style="width: 100%"
-        />
+        <label class="fld">
+          <span>Остаток на начало месяца</span>
+          <n-input-number
+            v-model:value="balance"
+            placeholder="0"
+            :show-button="false"
+            style="width: 100%"
+          >
+            <template #suffix>₸</template>
+          </n-input-number>
+        </label>
 
-        <MonthGrid v-model="period" />
-      </n-space>
+        <div class="fld">
+          <span>Месяц</span>
+          <MonthGrid v-model="period" />
+        </div>
+      </div>
 
       <template #footer>
-        <n-space justify="end">
-          <n-button v-if="account" type="error" :disabled="saving" @click="confirmDelete">
-            Удалить
+        <div class="modal-actions">
+          <n-button
+            v-if="account"
+            type="error"
+            secondary
+            :disabled="saving"
+            @click="confirmDelete"
+          >
+            <template #icon><Ic name="trash" :size="18" /></template>
           </n-button>
-
+          <div class="grow"></div>
+          <n-button :disabled="saving" @click="close">Отмена</n-button>
           <n-button type="primary" :loading="saving" :disabled="saving" @click="save">
             Сохранить
           </n-button>
-        </n-space>
+        </div>
       </template>
     </n-card>
   </n-modal>
@@ -37,15 +56,13 @@
 import MonthGrid from "./MonthGrid.vue";
 import { ref, watch } from "vue";
 import { monthYearToMs, msToMMyyyy } from "../utils";
-import { useDialog } from "naive-ui";
+import { confirm } from "../confirm";
 import { createAccount, deleteAccount, editAccount } from "../api";
 
 const props = defineProps({
   show: Boolean,
   account: Object,
 });
-
-const dialog = useDialog();
 
 const emit = defineEmits(["update:show", "updateAll"]);
 
@@ -60,22 +77,19 @@ watch(show, (v) => emit("update:show", v));
 const today = new Date();
 const firstDay = new Date(today.getFullYear(), today.getMonth(), 1);
 
-const id = ref(null);
 const name = ref("");
 const balance = ref(0);
 const period = ref(firstDay.valueOf());
 const saving = ref(false);
 
 watch(
-  () => props.account,
-  (a) => {
+  () => [props.account, props.show],
+  ([a]) => {
     if (!a) {
-      id.value = null;
       name.value = "";
       balance.value = 0;
       period.value = firstDay.valueOf();
     } else {
-      id.value = a.id;
       name.value = a.name;
       balance.value = a.opening;
       period.value = monthYearToMs(a.month);
@@ -84,14 +98,12 @@ watch(
   { immediate: true },
 );
 
-function confirmDelete() {
-  dialog.error({
-    title: "Подтверждение",
-    content: "Вы уверены что хотите удалить этот счет?",
-    positiveText: "Да",
-    negativeText: "Нет",
-    onPositiveClick: deleteFunc,
+async function confirmDelete() {
+  const ok = await confirm({
+    title: "Удалить счёт?",
+    text: `Счёт «${props.account?.name}» за этот месяц будет удалён.`,
   });
+  if (ok) await deleteFunc();
 }
 
 function close() {
@@ -102,8 +114,7 @@ async function deleteFunc() {
   if (saving.value) return;
   saving.value = true;
   try {
-    const accountId = props.account?.id;
-    await deleteAccount(accountId);
+    await deleteAccount(props.account?.id);
     emit("updateAll");
     close();
   } finally {
@@ -115,20 +126,13 @@ async function save() {
   if (saving.value) return;
   saving.value = true;
   try {
-    if (props.account) {
-      const accountId = props.account.id;
-      await editAccount(accountId, {
-        name: name.value,
-        month: msToMMyyyy(period.value),
-        opening: balance.value,
-      });
-    } else {
-      await createAccount({
-        name: name.value,
-        month: msToMMyyyy(period.value),
-        opening: balance.value,
-      });
-    }
+    const body = {
+      name: name.value,
+      month: msToMMyyyy(period.value),
+      opening: balance.value ?? 0,
+    };
+    if (props.account) await editAccount(props.account.id, body);
+    else await createAccount(body);
     emit("updateAll");
     close();
   } finally {

@@ -37,6 +37,7 @@ import {
   NEllipsis,
   NCheckbox,
   NVirtualList,
+  NSwitch,
 } from "naive-ui";
 
 const naive = create({
@@ -74,6 +75,7 @@ const naive = create({
     NCheckbox,
     NModal,
     NVirtualList,
+    NSwitch,
   ],
 });
 

@@ -152,3 +152,41 @@ export const deleteTransfer = async (id) => {
 export const deleteDebt = async (id) => {
   await api.delete("/api/debts/" + id);
 };
+
+// ---------- Погашения долгов ----------
+
+export const getDebtPayments = async (startDate, endDate) => {
+  try {
+    const { data } = await api.get("/api/debt-payments", {
+      params: {
+        startDate,
+        endDate,
+      },
+    });
+    return data;
+  } catch (e) {
+    // старый сервер без погашений — не ломаем загрузку остальных данных
+    if (e?.response?.status === 404) return [];
+    throw e;
+  }
+};
+
+export const createDebtPayment = async (debtId, payment) => {
+  await api.post(`/api/debts/${debtId}/payments`, payment);
+};
+
+export const deleteDebtPayment = async (id) => {
+  await api.delete("/api/debt-payments/" + id);
+};
+
+// ---------- Перенос месяца ----------
+
+export const getRollover = async (month) => {
+  const { data } = await api.get("/api/rollover", { params: { month } });
+  return data;
+};
+
+export const doRollover = async (payload) => {
+  const { data } = await api.post("/api/rollover", payload);
+  return data;
+};

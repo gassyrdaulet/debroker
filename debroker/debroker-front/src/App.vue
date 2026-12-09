@@ -23,6 +23,17 @@
               <template v-if="currentPage === 'home'">
                 <StatsPanel :totals="totals" />
 
+                <!-- Новый месяц без счетов: предложить перенос -->
+                <div v-if="loaded && accounts.length === 0" class="start-month">
+                  <div>
+                    <b>Счетов в этом месяце нет</b>
+                    <span>Перенесите остатки и постоянные категории из {{ prevMonthLabel }}</span>
+                  </div>
+                  <button class="btn-dark" @click="openRollover(prevMonth)">
+                    Перенести
+                  </button>
+                </div>
+
                 <div class="gap"></div>
 
                 <AccountsScroll
@@ -33,12 +44,12 @@
                       account = v;
                     }
                   "
+                  @rollover="openRollover(currentMonth)"
                 />
 
                 <div class="gap"></div>
 
                 <LimitsScroll
-                  :totals="totals"
                   :limits="limits"
                   @setModalOpen="
                     (v) => {
@@ -57,6 +68,7 @@
                   :incomes="incomes"
                   :transfers="transfers"
                   :debts="debts"
+                  :debtPayments="debtPayments"
                   @setModalOpen="
                     (v, defaultTypeValue) => {
                       transactionsModal = true;
@@ -69,24 +81,24 @@
 
               <AnalyticsScreen v-else :startDate="startDate" :endDate="endDate" />
 
-              <div class="bottom-nav">
-                <div
+              <nav class="bottom-nav">
+                <button
                   class="bottom-nav-item"
                   :class="{ active: currentPage === 'home' }"
                   @click="currentPage = 'home'"
                 >
-                  <Ic name="home" :size="23" />
-                  <n-text depth="3">Главная</n-text>
-                </div>
-                <div
+                  <Ic name="home" :size="22" />
+                  <span>Главная</span>
+                </button>
+                <button
                   class="bottom-nav-item"
                   :class="{ active: currentPage === 'analytics' }"
                   @click="currentPage = 'analytics'"
                 >
-                  <Ic name="chart" :size="23" />
-                  <n-text depth="3">Аналитика</n-text>
-                </div>
-              </div>
+                  <Ic name="chart" :size="22" />
+                  <span>Аналитика</span>
+                </button>
+              </nav>
             </template>
           </div>
           <n-modal v-model:show="showDateModal">
@@ -104,10 +116,10 @@
                 <span class="muted">число</span>
               </div>
               <template #footer>
-                <n-space justify="end">
+                <div class="modal-actions">
                   <n-button @click="showDateModal = false">Отмена</n-button>
                   <n-button @click="savePeriodAndUpdate" type="primary">Применить</n-button>
-                </n-space>
+                </div>
               </template>
             </n-card>
           </n-modal>
@@ -127,8 +139,15 @@
             :default-type="defaultType"
             :accounts="accounts"
             :limits="limits"
+            :debts="debts"
             @updateAll="updateAll"
           />
+          <RolloverModal
+            v-model:show="rolloverModal"
+            :month="rolloverMonth"
+            @done="onRolloverDone"
+          />
+          <ConfirmDialog />
         </n-loading-bar-provider>
       </n-dialog-provider>
     </n-message-provider>
@@ -145,8 +164,10 @@ import {
   verifyToken,
   getTransfers,
   getDebts,
+  getDebtPayments,
 } from "./api";
 import { ruRU, dateRuRU, createDiscreteApi } from "naive-ui";
+import { msToMMyyyy, formatMonthYear } from "./utils";
 
 import MonthGrid from "./components/MonthGrid.vue";
 import LoginForm from "./components/LoginForm.vue";
@@ -159,54 +180,106 @@ import AnalyticsScreen from "./components/AnalyticsScreen.vue";
 import LimitsModal from "./components/LimitsModal.vue";
 import AccountsModal from "./components/AccountsModal.vue";
 import TransactionsModal from "./components/TransactionsModal.vue";
+import RolloverModal from "./components/RolloverModal.vue";
+import ConfirmDialog from "./components/ConfirmDialog.vue";
+
+// Палитра — те же значения, что и CSS-переменные ниже
+const C = {
+  ink: "#111216",
+  muted: "#5c5e66",
+  placeholder: "#8a8c93",
+  line: "#d9d7cf",
+  lineStrong: "#b3b1a8",
+  field: "#f1f0eb",
+  pos: "#13703f",
+  neg: "#c42b1c",
+  warn: "#b06500",
+};
+
+const fieldTheme = {
+  color: C.field,
+  colorFocus: "#ffffff",
+  border: `1px solid ${C.line}`,
+  borderHover: `1px solid ${C.lineStrong}`,
+  borderFocus: `1px solid ${C.ink}`,
+  boxShadowFocus: `0 0 0 3px rgba(17, 18, 22, 0.08)`,
+  placeholderColor: C.placeholder,
+  heightMedium: "46px",
+  borderRadius: "12px",
+};
 
 const themeOverrides = {
   common: {
-    primaryColor: "#16171b",
-    primaryColorHover: "#33353d",
+    primaryColor: C.ink,
+    primaryColorHover: "#2b2d35",
     primaryColorPressed: "#000000",
-    primaryColorSuppl: "#16171b",
+    primaryColorSuppl: C.ink,
+    errorColor: C.neg,
+    errorColorHover: "#d63a2a",
+    errorColorPressed: "#a32416",
+    successColor: C.pos,
+    warningColor: C.warn,
+    textColorBase: C.ink,
+    textColor1: C.ink,
+    textColor2: "#2c2e35",
+    textColor3: C.muted,
+    placeholderColor: C.placeholder,
     borderRadius: "12px",
     fontFamily: "'Manrope', system-ui, -apple-system, 'Segoe UI', sans-serif",
-    inputColor: "#f1f1ed",
-    inputColorDisabled: "#f1f1ed",
-    borderColor: "transparent",
-    fontWeightStrong: "600",
+    inputColor: C.field,
+    inputColorDisabled: "#e9e8e2",
+    borderColor: C.line,
+    dividerColor: C.line,
+    fontWeightStrong: "700",
   },
-  Button: { borderRadiusMedium: "12px", fontWeight: "600" },
-  Card: { borderRadius: "22px" },
-  Input: {
-    color: "#f1f1ed",
-    colorFocus: "#ffffff",
-    border: "1px solid transparent",
-    borderHover: "1px solid #cfcfc8",
-    borderFocus: "1px solid #16171b",
-    boxShadowFocus: "none",
+  Button: {
+    borderRadiusMedium: "12px",
     heightMedium: "44px",
-    borderRadius: "12px",
+    paddingMedium: "0 20px",
+    fontWeight: "700",
+    border: `1px solid ${C.line}`,
+    color: C.field,
+    colorHover: "#e8e7e1",
   },
+  Card: {
+    borderRadius: "24px",
+    titleFontSizeMedium: "19px",
+    titleFontWeight: "800",
+    paddingMedium: "22px 22px 20px",
+    borderColor: C.line,
+  },
+  Input: fieldTheme,
+  InputNumber: { peers: { Input: fieldTheme } },
   InternalSelection: {
-    color: "#f1f1ed",
+    ...fieldTheme,
     colorActive: "#ffffff",
-    border: "1px solid transparent",
-    borderHover: "1px solid #cfcfc8",
-    borderActive: "1px solid #16171b",
-    borderFocus: "1px solid #16171b",
-    boxShadowActive: "none",
-    boxShadowFocus: "none",
-    heightMedium: "44px",
-    borderRadius: "12px",
+    borderActive: `1px solid ${C.ink}`,
+    boxShadowActive: `0 0 0 3px rgba(17, 18, 22, 0.08)`,
   },
-  Tabs: { tabBorderRadius: "12px" },
+  Tabs: {
+    tabBorderRadius: "10px",
+    colorSegment: "#e5e3dc",
+    tabColorSegment: "#ffffff",
+    tabTextColorSegment: C.muted,
+    tabTextColorActiveSegment: C.ink,
+    tabTextColorHoverSegment: C.ink,
+    tabFontWeightActive: "700",
+    tabFontWeight: "600",
+  },
+  Checkbox: { colorChecked: C.ink, borderChecked: `1px solid ${C.ink}`, border: `1px solid ${C.lineStrong}` },
+  Switch: { railColorActive: C.ink },
 };
 
 const currentPage = ref("home");
 const totals = ref({
   totalIncome: 0,
+  totalInflow: 0,
   totalExpense: 0,
   totalOpenings: 0,
   totalDebt: 0,
   totalLimits: 0,
+  debtOwe: 0,
+  debtOwed: 0,
 });
 const account = ref(null);
 const accounts = ref([]);
@@ -220,9 +293,11 @@ const expenses = ref([]);
 const incomes = ref([]);
 const transfers = ref([]);
 const debts = ref([]);
+const debtPayments = ref([]);
 const transactionsModal = ref(false);
 const authLoading = ref(true);
 const isAuth = ref(false);
+const loaded = ref(false);
 const showDateModal = ref(false);
 const today = new Date();
 const startDate = ref(
@@ -235,6 +310,33 @@ const endDateInput = ref(endDate.value);
 const monthInput = ref(
   new Date(today.getFullYear(), today.getMonth(), 1).valueOf(),
 );
+
+// ---------- Перенос месяца ----------
+const rolloverModal = ref(false);
+const rolloverMonth = ref(null);
+const currentMonth = computed(() => msToMMyyyy(startDate.value));
+const prevMonth = computed(() => {
+  const d = new Date(startDate.value);
+  return msToMMyyyy(new Date(d.getFullYear(), d.getMonth() - 1, 1).valueOf());
+});
+const prevMonthLabel = computed(() => {
+  const [name, year] = formatMonthYear(prevMonth.value).split(" ");
+  const genitive = {
+    Январь: "января", Февраль: "февраля", Март: "марта", Апрель: "апреля",
+    Май: "мая", Июнь: "июня", Июль: "июля", Август: "августа",
+    Сентябрь: "сентября", Октябрь: "октября", Ноябрь: "ноября", Декабрь: "декабря",
+  };
+  return `${genitive[name] || name} ${year}`;
+});
+function openRollover(month) {
+  rolloverMonth.value = month;
+  rolloverModal.value = true;
+}
+function onRolloverDone(sourceMonth) {
+  // перенесли текущий месяц → переходим в следующий, иначе просто обновляем
+  if (sourceMonth === currentMonth.value) shiftMonth(1);
+  else updateAll();
+}
 
 const lastDayOf = (ms) => {
   const d = new Date(ms);
@@ -309,22 +411,25 @@ const updateAll = async (start = startDate.value, end = endDate.value, manual = 
   const to = ymd(end);
   refreshing.value = true;
   try {
-    const [t, acc, lim, ops, tr, db] = await Promise.all([
+    const [t, acc, lim, ops, tr, db, pays] = await Promise.all([
       getTotals(from, to),
       getAccounts(from, to),
       getLimits(from, to),
       getOperations(from, to),
       getTransfers(from, to),
       getDebts(from, to),
+      getDebtPayments(from, to),
     ]);
     if (seq !== refreshSeq) return; // пришёл более новый запрос
     totals.value = t;
     accounts.value = acc;
     limits.value = lim;
     expenses.value = ops.filter(({ type }) => type === "expense");
-    incomes.value = ops.filter(({ type }) => type === "income");
+    incomes.value = ops.filter(({ type }) => type === "income" || type === "inflow");
     transfers.value = tr.map((v) => Object.assign({}, v, { type: "transfer" }));
     debts.value = db.map((v) => Object.assign({}, v, { type: "debt" }));
+    debtPayments.value = pays.map((v) => Object.assign({}, v, { type: "debtPayment" }));
+    loaded.value = true;
     if (manual) message.success("Данные обновлены", { duration: 1500 });
   } catch (e) {
     if (seq !== refreshSeq) return;
@@ -344,13 +449,13 @@ window.addEventListener("unhandledrejection", (ev) => {
   showError(ev.reason);
 });
 
-updateAll(startDate.value, endDate.value);
-
+// первая загрузка — после проверки токена (watch ниже), иначе ложное «сессия истекла»
 watch([isAuth], ([newIsAuth]) => {
   if (newIsAuth) updateAll();
 });
 
 watch([startDate, endDate], async ([startDateNew, endDateNew]) => {
+  loaded.value = false;
   updateAll(startDateNew, endDateNew);
 });
 
@@ -366,16 +471,25 @@ const savePeriodAndUpdate = () => {
 
 <style>
 :root {
-  --bg: #f6f6f3;
+  --bg: #e9e7e1;
   --surface: #ffffff;
-  --ink: #16171b;
-  --muted: #8b8d94;
-  --line: #ececE7;
-  --field: #f1f1ed;
-  --line-strong: #cfcfc8;
-  --pos: #1f8a5b;
-  --neg: #c8372d;
-  --warn: #d98a00;
+  --ink: #111216;
+  --ink-2: #2c2e35;
+  --muted: #5c5e66;
+  --faint: #8a8c93;
+  --line: #d9d7cf;
+  --line-soft: #e8e6e0;
+  --line-strong: #b3b1a8;
+  --field: #f1f0eb;
+  --pos: #13703f;
+  --pos-soft: #dcefe3;
+  --neg: #c42b1c;
+  --neg-soft: #fbe3df;
+  --warn: #b06500;
+  --warn-soft: #fbecd6;
+  --info: #2457c5;
+  --info-soft: #e0e8fa;
+  --shadow: 0 1px 2px rgba(17, 18, 22, 0.06), 0 8px 24px -14px rgba(17, 18, 22, 0.28);
 }
 html {
   overflow-y: scroll; /* без прыжка вёрстки при блокировке скролла модалкой */
@@ -394,10 +508,10 @@ body {
 .app {
   max-width: 460px;
   margin: auto;
-  padding: 0 20px 96px 20px;
+  padding: 0 16px 100px 16px;
 }
 .gap {
-  height: 30px;
+  height: 22px;
 }
 .center-spin {
   height: 100vh;
@@ -409,13 +523,96 @@ body {
   padding-top: 90px;
 }
 .modal {
-  width: 420px;
-  max-width: calc(100vw - 32px);
+  width: 440px;
+  max-width: calc(100vw - 24px);
+  box-sizing: border-box;
+  overflow: hidden;
+  box-shadow: 0 24px 60px -12px rgba(0, 0, 0, 0.45) !important;
+}
+.modal .n-card__content {
+  min-width: 0;
+}
+.modal-actions {
+  display: flex;
+  gap: 10px;
+  justify-content: flex-end;
+}
+.modal-actions .grow {
+  flex: 1;
 }
 .center {
   display: flex;
   justify-content: center;
   align-items: center;
+}
+.muted {
+  color: var(--muted);
+}
+
+/* Формы в модалках */
+.form {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+.fld {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.fld > span {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink-2);
+  letter-spacing: 0.01em;
+}
+.fld > span .opt {
+  font-style: normal;
+  font-weight: 500;
+  color: var(--faint);
+  margin-left: 4px;
+}
+.fld-row {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.fld-row.two {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+.switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--field);
+  border: 1px solid var(--line);
+  cursor: pointer;
+}
+.switch-row b {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+}
+.switch-row small {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+/* Белая панель-секция */
+.panel {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 22px;
+  padding: 16px;
+  box-shadow: var(--shadow);
 }
 
 /* Заголовки секций */
@@ -424,31 +621,116 @@ body {
   align-items: center;
   justify-content: space-between;
   margin-bottom: 12px;
+  min-height: 36px;
 }
 .sec-head h3 {
   margin: 0;
-  font-size: 17px;
-  font-weight: 700;
+  font-size: 18px;
+  font-weight: 800;
   letter-spacing: -0.02em;
 }
 .sec-actions {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 6px;
 }
 .ghost-btn {
   display: grid;
   place-items: center;
-  width: 34px;
-  height: 34px;
-  border: 0;
-  border-radius: 10px;
-  background: transparent;
+  width: 36px;
+  height: 36px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: var(--surface);
   color: var(--ink);
   cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
 }
 .ghost-btn:hover {
-  background: rgba(22, 23, 27, 0.06);
+  border-color: var(--ink);
+}
+.ghost-btn.dark {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: #fff;
+}
+.ghost-btn.dark:hover {
+  background: #2b2d35;
+}
+.btn-dark {
+  height: 40px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--ink);
+  color: #fff;
+  font: inherit;
+  font-weight: 700;
+  font-size: 14px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.btn-dark:hover {
+  background: #2b2d35;
+}
+
+/* Метки */
+.tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  background: var(--field);
+  color: var(--ink-2);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.tag.info {
+  background: var(--info-soft);
+  color: var(--info);
+  box-shadow: none;
+}
+.tag.pos {
+  background: var(--pos-soft);
+  color: var(--pos);
+  box-shadow: none;
+}
+.tag.neg {
+  background: var(--neg-soft);
+  color: var(--neg);
+  box-shadow: none;
+}
+.tag.warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+  box-shadow: none;
+}
+
+/* Баннер нового месяца */
+.start-month {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 14px;
+  padding: 14px 14px 14px 16px;
+  border-radius: 18px;
+  background: var(--warn-soft);
+  border: 1px solid #efcf9f;
+}
+.start-month > div {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  color: #6b4300;
+}
+.start-month b {
+  display: block;
+  font-size: 14px;
+  color: var(--ink);
 }
 
 /* Нижняя навигация */
@@ -460,8 +742,9 @@ body {
   width: 100%;
   max-width: 460px;
   display: flex;
-  justify-content: space-evenly;
-  background: rgba(255, 255, 255, 0.86);
+  justify-content: center;
+  gap: 8px;
+  background: rgba(255, 255, 255, 0.94);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
   border-top: 1px solid var(--line);
@@ -473,14 +756,22 @@ body {
   flex-direction: column;
   align-items: center;
   gap: 2px;
-  min-width: 72px;
+  min-width: 96px;
+  padding: 6px 0;
+  border: 0;
+  border-radius: 14px;
+  background: transparent;
+  font: inherit;
   font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
   cursor: pointer;
-  opacity: 0.5;
-  transition: opacity 0.15s;
+  transition: background 0.15s, color 0.15s;
 }
 .bottom-nav-item.active {
-  opacity: 1;
+  color: var(--ink);
+  background: var(--field);
+  font-weight: 800;
 }
 </style>
 
@@ -508,8 +799,11 @@ html {
   transform: translateY(12px) !important;
 }
 .n-modal-mask {
-  background: rgba(22, 23, 27, 0.38) !important;
-  backdrop-filter: blur(3px);
+  background: rgba(17, 18, 22, 0.55) !important;
+  backdrop-filter: blur(4px);
+}
+.n-modal-body-wrapper .n-modal-scroll-content {
+  padding: 16px 0;
 }
 .until {
   display: flex;
@@ -517,8 +811,5 @@ html {
   gap: 10px;
   margin-top: 16px;
   font-size: 14px;
-}
-.until .muted {
-  color: var(--muted);
 }
 </style>

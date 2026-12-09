@@ -11,7 +11,7 @@
       <button class="icon-btn" title="Обновить" :disabled="loading" @click="$emit('updateAll')">
         <Ic name="refresh" :size="18" :class="{ spin: loading }" />
       </button>
-      <button class="avatar" :title="username" @click="confirmDelete">
+      <button class="avatar" :title="username" @click="confirmLogout">
         {{ initial }}
       </button>
     </div>
@@ -20,12 +20,11 @@
 
 <script setup>
 import { computed } from "vue";
-import { useDialog } from "naive-ui";
+import { confirm } from "../confirm";
 
 const emit = defineEmits(["changeDates", "shift", "setIsAuth", "updateAll"]);
 const props = defineProps(["startDate", "endDate", "loading"]);
 
-const dialog = useDialog();
 const username = localStorage.getItem("username") || "";
 const initial = (username[0] || "?").toUpperCase();
 
@@ -43,14 +42,15 @@ const label = computed(() => {
   return e.getDate() === lastDay ? name : `${name} · по ${e.getDate()}`;
 });
 
-function confirmDelete() {
-  dialog.warning({
-    title: "Выйти?",
-    content: `Вы вошли как ${username}`,
-    positiveText: "Выйти",
-    negativeText: "Отмена",
-    onPositiveClick: logout,
+async function confirmLogout() {
+  const ok = await confirm({
+    title: "Выйти из аккаунта?",
+    text: `Вы вошли как ${username}`,
+    ok: "Выйти",
+    tone: "neutral",
+    icon: "logout",
   });
+  if (ok) logout();
 }
 
 const logout = () => {
@@ -67,8 +67,8 @@ const logout = () => {
   padding: 18px 0 14px;
 }
 .brand {
-  font-size: 20px;
-  font-weight: 700;
+  font-size: 21px;
+  font-weight: 800;
   letter-spacing: -0.03em;
 }
 .hdr-actions {
@@ -84,10 +84,11 @@ button {
 .period {
   display: flex;
   align-items: center;
-  height: 36px;
+  height: 38px;
   border: 1px solid var(--line);
   border-radius: 12px;
   background: var(--surface);
+  box-shadow: var(--shadow);
   overflow: hidden;
 }
 .period button {
@@ -105,14 +106,15 @@ button {
   background: rgba(22, 23, 27, 0.06) !important;
 }
 .plabel {
-  padding: 0 4px;
+  padding: 0 6px;
   font-size: 13px;
-  font-weight: 700;
+  font-weight: 800;
   white-space: nowrap;
 }
 .icon-btn {
-  width: 36px;
-  height: 36px;
+  width: 38px;
+  height: 38px;
+  box-shadow: var(--shadow);
   display: grid;
   place-items: center;
   border: 1px solid var(--line);
@@ -120,8 +122,8 @@ button {
   background: var(--surface);
 }
 .avatar {
-  width: 36px;
-  height: 36px;
+  width: 38px;
+  height: 38px;
   border: 0;
   border-radius: 12px;
   background: var(--ink);
