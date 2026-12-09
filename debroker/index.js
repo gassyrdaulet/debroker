@@ -197,7 +197,7 @@ async function accountsWithBalance(username, months, from, exclusiveTo) {
         SUM(CASE WHEN dd.direction = 'lent' THEN dp.amount ELSE -dp.amount END) AS sumPay
       FROM debt_payments dp
       JOIN debts dd ON dd.id = dp.debtId
-      WHERE dp.date >= ? AND dp.date < ? AND dp.user = ?
+      WHERE dp.date >= ? AND dp.date < ? AND dp.user = ? AND dp.forgiven = 0
       GROUP BY dp.accountId
     ) p ON p.accountId = a.id
     LEFT JOIN (
@@ -280,7 +280,7 @@ router.get(
     const debtPay = await q.get(
       `SELECT COALESCE(SUM(CASE WHEN d.direction = 'lent' THEN p.amount ELSE -p.amount END), 0) AS v
        FROM debt_payments p JOIN debts d ON d.id = p.debtId
-       WHERE p.date >= ? AND p.date < ? AND p.user = ?`,
+       WHERE p.date >= ? AND p.date < ? AND p.user = ? AND p.forgiven = 0`,
       [from, exclusiveTo, username],
     );
 
@@ -821,6 +821,33 @@ router.post(
   }),
 );
 
+// Простить долг: остаток закрывается без движения денег
+router.post(
+  "/debts/:id/forgive",
+  authenticate,
+  handle(async (req) => {
+    const { username } = req.user;
+    const debtId = parseInt(req.params.id);
+    if (isNaN(debtId)) throw bad("Некорректный ID долга");
+    const debt = await q.get("SELECT * FROM debts WHERE id = ? AND user = ?", [debtId, username]);
+    if (!debt) throw new HttpError(404, "Долг не найден");
+    const { paid } = await q.get(
+      "SELECT COALESCE(SUM(amount), 0) AS paid FROM debt_payments WHERE debtId = ? AND user = ?",
+      [debtId, username],
+    );
+    const left = Math.round((debt.amount - paid) * 100) / 100;
+    if (left <= 0.005) throw bad("Долг уже закрыт");
+    const date = parseDateTime(req.body?.date, { required: false });
+    if (date < debt.date.replace("T", " ")) throw bad("Дата раньше даты долга");
+    const comment = parseComment(req.body?.comment);
+    const r = await q.run(
+      "INSERT INTO debt_payments (debtId, accountId, amount, date, comment, user, forgiven) VALUES (?, NULL, ?, ?, ?, ?, 1)",
+      [debtId, left, date, comment, username],
+    );
+    return { id: r.lastID, debtId, amount: left, date, comment, forgiven: 1 };
+  }),
+);
+
 router.put(
   "/debt-payments/:id",
   authenticate,
@@ -830,6 +857,7 @@ router.put(
     if (isNaN(id)) throw bad("Некорректный ID погашения");
     const existing = await q.get("SELECT * FROM debt_payments WHERE id = ? AND user = ?", [id, username]);
     if (!existing) throw new HttpError(404, "Погашение не найдено");
+    if (existing.forgiven) throw bad("Прощение нельзя изменить — удалите его");
     const p = paymentBody(req.body, { dateRequired: true });
     await checkPayment(username, existing.debtId, p.amount, id);
     await q.run(

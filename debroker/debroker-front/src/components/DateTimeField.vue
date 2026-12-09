@@ -79,6 +79,9 @@ const setNow = () => emit("update:modelValue", Date.now());
   min-width: 0;
   max-width: 100%;
   height: 46px;
+  /* iOS рисует значение сверху и игнорирует вертикальный padding:
+     центрируем через line-height (46 - 2px рамки) */
+  line-height: 44px;
   margin: 0;
   padding: 0 12px;
   border: 1px solid var(--line);
@@ -89,10 +92,19 @@ const setNow = () => emit("update:modelValue", Date.now());
   font-weight: 600;
   color: var(--ink);
   box-sizing: border-box;
-  text-align: left;
+  text-align: center;
 }
+/* У Safari свои отступы у значения даты — обнуляем и центрируем */
 .dt-input::-webkit-date-and-time-value {
-  text-align: left;
+  margin: 0;
+  width: 100%;
+  text-align: center;
+  line-height: 44px;
+}
+.dt-input::-webkit-datetime-edit {
+  display: inline-block;
+  padding: 0;
+  line-height: 44px;
 }
 .dt-input::-webkit-calendar-picker-indicator {
   opacity: 0.6;

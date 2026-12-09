@@ -104,6 +104,7 @@ db.serialize(() => {
     date TEXT NOT NULL,  -- Формат: 'YYYY-MM-DD HH:mm:ss'
     comment TEXT,
     user TEXT NOT NULL,
+    forgiven INTEGER NOT NULL DEFAULT 0,  -- 1: долг прощён, деньги не двигались (accountId = NULL)
     FOREIGN KEY (debtId) REFERENCES debts(id) ON DELETE CASCADE,
     FOREIGN KEY (accountId) REFERENCES accounts(id) ON DELETE SET NULL
   )`);
@@ -180,6 +181,13 @@ const migrations = [
       FROM debts d
       WHERE d.paid = 1 AND NOT EXISTS (SELECT 1 FROM debt_payments p WHERE p.debtId = d.id)
     `);
+  },
+  // v2: прощение долга — закрывающая запись без движения денег
+  async () => {
+    const cols = await q.all("PRAGMA table_info(debt_payments)");
+    if (!cols.some((c) => c.name === "forgiven")) {
+      await q.run("ALTER TABLE debt_payments ADD COLUMN forgiven INTEGER NOT NULL DEFAULT 0");
+    }
   },
 ];
 

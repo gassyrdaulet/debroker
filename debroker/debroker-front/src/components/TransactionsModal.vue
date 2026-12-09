@@ -109,7 +109,8 @@
         <div v-if="type === 'debt' && debt" class="repay">
           <div class="repay-head">
             <b>{{ debt.direction === "lent" ? "Возвраты" : "Погашения" }}</b>
-            <span v-if="debt.remaining <= 0" class="tag pos"><Ic name="check" :size="12" /> Закрыт</span>
+            <span v-if="debt.remaining <= 0 && wasForgiven" class="tag info"><Ic name="handshake" :size="12" /> Прощён</span>
+            <span v-else-if="debt.remaining <= 0" class="tag pos"><Ic name="check" :size="12" /> Закрыт</span>
             <span v-else class="tag warn">Осталось {{ fmtMoney(debt.remaining) }}</span>
           </div>
           <div class="bar">
@@ -120,11 +121,15 @@
           </div>
 
           <div v-if="debt.payments?.length" class="pays">
-            <div v-for="p in debt.payments" :key="p.id" class="pay">
+            <div v-for="p in debt.payments" :key="p.id" class="pay" :class="{ forgiven: p.forgiven }">
               <div class="pay-main">
-                <div class="num pay-amt">{{ fmtMoney(p.amount) }}</div>
+                <div class="num pay-amt">
+                  {{ fmtMoney(p.amount) }}
+                  <span v-if="p.forgiven" class="tag info">прощено</span>
+                </div>
                 <div class="pay-sub">
-                  {{ fmtDate(p.date) }}<template v-if="p.accountName"> · {{ p.accountName }}</template>
+                  {{ fmtDate(p.date) }}<template v-if="p.forgiven"> · без движения денег</template>
+                  <template v-else-if="p.accountName"> · {{ p.accountName }}</template>
                   <template v-if="p.comment"> · {{ p.comment }}</template>
                 </div>
               </div>
@@ -136,9 +141,13 @@
 
           <template v-if="debt.remaining > 0">
             <div v-if="!payOpen" class="repay-cta">
-              <n-button block secondary @click="openPay">
+              <n-button secondary @click="openPay">
                 <template #icon><Ic name="check" :size="18" /></template>
                 {{ debt.direction === "lent" ? "Мне вернули" : "Я вернул" }}
+              </n-button>
+              <n-button secondary :loading="forgiving" @click="forgive">
+                <template #icon><Ic name="handshake" :size="18" /></template>
+                {{ debt.direction === "lent" ? "Простить" : "Мне простили" }}
               </n-button>
             </div>
             <div v-else class="pay-form">
@@ -207,6 +216,7 @@ import {
   deleteTransfer,
   createDebtPayment,
   deleteDebtPayment,
+  forgiveDebt,
 } from "../api";
 import { msToLocalISO, fmtMoney, formatMonthYearShort } from "../utils";
 import { confirm } from "../confirm";
@@ -426,7 +436,41 @@ async function addPayment() {
   }
 }
 
+const wasForgiven = computed(() => !!debt.value?.payments?.some((p) => p.forgiven));
+const forgiving = ref(false);
+
+async function forgive() {
+  const d = debt.value;
+  const lent = d.direction === "lent";
+  const ok = await confirm({
+    title: lent ? "Простить долг?" : "Вам простили долг?",
+    text: `Остаток ${fmtMoney(d.remaining)} (${d.debtFrom}) спишется, и долг закроется. Деньги на счетах не изменятся.`,
+    ok: lent ? "Простить" : "Да, закрыть",
+    tone: "neutral",
+    icon: "handshake",
+  });
+  if (!ok || forgiving.value) return;
+  forgiving.value = true;
+  try {
+    await forgiveDebt(d.id, { date: msToLocalISO(Date.now()) });
+    emit("updateAll");
+  } finally {
+    forgiving.value = false;
+  }
+}
+
 async function removePayment(p) {
+  if (p.forgiven) {
+    const ok = await confirm({
+      title: "Отменить прощение?",
+      text: `Долг снова станет открытым с остатком ${fmtMoney(p.amount)}.`,
+      ok: "Отменить прощение",
+    });
+    if (!ok) return;
+    await deleteDebtPayment(p.id);
+    emit("updateAll");
+    return;
+  }
   const ok = await confirm({
     title: "Удалить погашение?",
     text: `${fmtMoney(p.amount)} от ${fmtDate(p.date)} — остаток долга снова увеличится.`,
@@ -680,7 +724,17 @@ async function remove() {
   height: 30px;
 }
 .repay-cta {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
   margin-top: 12px;
+}
+.pay-amt .tag {
+  margin-left: 6px;
+  vertical-align: 1px;
+}
+.pay.forgiven .pay-amt {
+  color: var(--muted);
 }
 .pay-form {
   display: flex;

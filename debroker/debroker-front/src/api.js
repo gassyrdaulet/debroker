@@ -175,6 +175,10 @@ export const createDebtPayment = async (debtId, payment) => {
   await api.post(`/api/debts/${debtId}/payments`, payment);
 };
 
+export const forgiveDebt = async (debtId, body = {}) => {
+  await api.post(`/api/debts/${debtId}/forgive`, body);
+};
+
 export const deleteDebtPayment = async (id) => {
   await api.delete("/api/debt-payments/" + id);
 };

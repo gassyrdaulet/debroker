@@ -92,8 +92,15 @@
                 {{ sign(op) }}{{ fmtMoney(op.amount) }}
               </div>
               <div v-if="op.type === 'debt'" class="tx-note" :class="{ done: op.remaining <= 0 }">
-                {{ op.remaining <= 0 ? "закрыт" : "осталось " + fmtMoney(op.remaining) }}
+                {{
+                  op.remaining > 0
+                    ? "осталось " + fmtMoney(op.remaining)
+                    : op.payments?.some((p) => p.forgiven)
+                      ? "прощён"
+                      : "закрыт"
+                }}
               </div>
+              <div v-else-if="op.type === 'debtPayment' && op.forgiven" class="tx-note">без денег</div>
             </div>
           </div>
         </template>
@@ -205,6 +212,9 @@ function title(op) {
   if (op.type === "income") return op.category;
   if (op.type === "inflow") return op.category || "Поступление";
   if (op.type === "transfer") return `${op.accountName} → ${op.accountToName}`;
+  if (op.type === "debtPayment" && op.forgiven) {
+    return `${op.direction === "lent" ? "Простил" : "Мне простили"}: ${op.debtFrom}`;
+  }
   if (op.type === "debtPayment") {
     return `${op.direction === "lent" ? "Возврат от" : "Вернул"}: ${op.debtFrom}`;
   }
@@ -238,7 +248,7 @@ function kind(op) {
     case "debt":
       return op.direction === "lent" ? "debt-out" : "debt-in";
     case "debtPayment":
-      return "pay";
+      return op.forgiven ? "neutral" : "pay";
   }
   return "neutral";
 }
@@ -253,7 +263,7 @@ function icon(op) {
     case "transfer":
       return "swap";
     case "debtPayment":
-      return "check";
+      return op.forgiven ? "handshake" : "check";
   }
   return "handshake";
 }
@@ -261,7 +271,7 @@ function sign(op) {
   if (op.type === "income" || op.type === "inflow") return "+";
   if (op.type === "expense") return "−";
   if (op.type === "debt") return op.direction === "lent" ? "−" : "+";
-  if (op.type === "debtPayment") return op.direction === "lent" ? "+" : "−";
+  if (op.type === "debtPayment") return op.forgiven ? "" : op.direction === "lent" ? "+" : "−";
   return "";
 }
 
