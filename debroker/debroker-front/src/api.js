@@ -202,6 +202,8 @@ export const getCategories = async () => (await api.get("/api/categories")).data
 export const getCategoryHistory = async (id) => (await api.get(`/api/categories/${id}/history`)).data;
 export const createCategory = async (body) => (await api.post("/api/categories", body)).data;
 export const editCategory = async (id, body) => (await api.put(`/api/categories/${id}`, body)).data;
+export const deleteCategory = async (id) => (await api.delete(`/api/categories/${id}`)).data;
+export const deletePerson = async (id) => (await api.delete(`/api/people/${id}`)).data;
 export const mergeCategory = async (id, intoId) =>
   (await api.post(`/api/categories/${id}/merge`, { intoId })).data;
 

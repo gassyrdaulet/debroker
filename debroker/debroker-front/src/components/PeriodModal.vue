@@ -1,5 +1,5 @@
 <template>
-  <n-modal v-model:show="show">
+  <n-modal v-model:show="show" :auto-focus="false">
     <n-card class="modal" title="Период" closable @close="show = false">
       <div class="form">
         <MonthGrid :modelValue="month" @update:modelValue="pickMonth" />

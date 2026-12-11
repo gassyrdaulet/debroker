@@ -77,7 +77,7 @@
     </div>
 
     <!-- Карточка записи -->
-    <n-modal v-model:show="itemOpen">
+    <n-modal v-model:show="itemOpen" :auto-focus="false">
       <n-card v-if="item" class="modal" :title="item.name" closable @close="itemOpen = false">
         <div class="form">
           <label class="fld">
@@ -152,6 +152,11 @@
               </div>
             </template>
           </div>
+
+          <button v-if="canDelete" type="button" class="del-btn" :disabled="busy" @click="removeItem">
+            <Ic name="trash" :size="16" />
+            Удалить из справочника
+          </button>
         </div>
 
         <template #footer>
@@ -184,6 +189,8 @@ import {
   editPerson,
   mergePerson,
   getPersonDebts,
+  deleteCategory,
+  deletePerson,
 } from "../api";
 
 const props = defineProps({
@@ -339,6 +346,31 @@ async function toggleArchive() {
   try {
     if (tab.value === "people") await editPerson(item.value.id, { isArchived });
     else await editCategory(item.value.id, { isArchived });
+    emit("changed");
+    itemOpen.value = false;
+  } finally {
+    busy.value = false;
+  }
+}
+
+// Удалить можно только то, по чему нет ни одной записи
+const canDelete = computed(() => {
+  if (!item.value || histLoading.value) return false;
+  if (tab.value === "people") return !personDebts.value.length;
+  return !item.value.opsCount && history.value.every((m) => !m.count);
+});
+
+async function removeItem() {
+  const ok = await confirm({
+    title: "Удалить?",
+    text: `«${item.value.name}» удалится из справочника и из всех месяцев. Записей по ней нет, так что ничего не потеряется.`,
+    ok: "Удалить",
+  });
+  if (!ok) return;
+  busy.value = true;
+  try {
+    if (tab.value === "people") await deletePerson(item.value.id);
+    else await deleteCategory(item.value.id);
     emit("changed");
     itemOpen.value = false;
   } finally {
@@ -628,6 +660,7 @@ function plural(n, one, few, many) {
   overflow-y: auto;
 }
 .hrow {
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -682,6 +715,22 @@ function plural(n, one, few, many) {
 }
 .hrow-right.done {
   color: var(--pos);
+}
+.del-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  padding: 12px 14px;
+  border: 0;
+  border-radius: 14px;
+  background: var(--neg-soft);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--neg);
+  cursor: pointer;
 }
 .merge-open {
   display: flex;

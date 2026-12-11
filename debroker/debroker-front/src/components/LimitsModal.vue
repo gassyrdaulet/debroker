@@ -1,5 +1,5 @@
 <template>
-  <n-modal v-model:show="show" :mask-closable="false">
+  <n-modal v-model:show="show" :mask-closable="false" :auto-focus="false">
     <n-card class="modal" :title="limit?.name || ''" closable @close="close">
       <div v-if="limit" class="form">
         <div class="kind">
@@ -11,15 +11,7 @@
 
         <label class="fld">
           <span>План на месяц <i class="opt">необязательно</i></span>
-          <n-input-number
-            v-model:value="amount"
-            :placeholder="isIncome ? 'Без плана — только учёт' : 'Без плана — только учёт трат'"
-            :show-button="false"
-            :min="0"
-            style="width: 100%"
-          >
-            <template #suffix>₸</template>
-          </n-input-number>
+          <MoneyInput v-model:value="amount" placeholder="Без плана — только учёт" />
         </label>
 
         <label class="switch-row">

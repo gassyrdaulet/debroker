@@ -379,7 +379,7 @@ router.get(
       `
       SELECT c.*,
         (SELECT COUNT(*) FROM limits l WHERE l.categoryId = c.id AND l.isDeleted = 0) AS monthsCount,
-        (SELECT l.amount FROM limits l WHERE l.categoryId = c.id AND l.isDeleted = 0
+        (SELECT l.amount FROM limits l WHERE l.categoryId = c.id AND l.isDeleted = 0 AND l.amount > 1
            ORDER BY CAST(substr(l.month, 3) AS INTEGER) DESC, CAST(substr(l.month, 1, 2) AS INTEGER) DESC LIMIT 1) AS lastAmount,
         (SELECT l.month FROM limits l WHERE l.categoryId = c.id AND l.isDeleted = 0
            ORDER BY CAST(substr(l.month, 3) AS INTEGER) DESC, CAST(substr(l.month, 1, 2) AS INTEGER) DESC LIMIT 1) AS lastMonth,
@@ -390,6 +390,30 @@ router.get(
       `,
       [username],
     );
+    // Факт за последний месяц с записями — подсказка суммы плана, если плана ещё не было
+    const facts = await q.all(
+      `
+      SELECT l.categoryId AS id, substr(o.date, 1, 7) AS ym, SUM(o.amount) AS total
+      FROM operations o JOIN limits l ON l.id = o.limitId
+      WHERE o.type = 'expense' AND o.user = ? AND l.categoryId IS NOT NULL
+      GROUP BY l.categoryId, ym
+      UNION ALL
+      SELECT categoryId AS id, substr(date, 1, 7) AS ym, SUM(amount) AS total
+      FROM operations
+      WHERE type = 'income' AND user = ? AND categoryId IS NOT NULL
+      GROUP BY categoryId, ym
+      `,
+      [username, username],
+    );
+    const thisYm = new Date().toISOString().slice(0, 7);
+    const lastFact = new Map();
+    for (const f of facts) {
+      const prev = lastFact.get(f.id);
+      // предпочитаем завершённые месяцы текущему
+      const better = !prev || (prev.ym === thisYm && f.ym < thisYm) || (f.ym > prev.ym && (f.ym < thisYm || prev.ym === thisYm));
+      if (better) lastFact.set(f.id, f);
+    }
+    for (const r of rows) r.lastFact = Math.round(lastFact.get(r.id)?.total || 0);
     return req.query.kind ? rows.filter((r) => r.kind === req.query.kind) : rows;
   }),
 );
@@ -470,6 +494,26 @@ router.put(
       throw e;
     }
     return { ...c, name, recurring, isArchived };
+  }),
+);
+
+// Удалить можно только запись без операций — иначе архив или объединение
+router.delete(
+  "/categories/:id",
+  authenticate,
+  handle(async (req) => {
+    const { username } = req.user;
+    const c = await q.get("SELECT * FROM categories WHERE id = ? AND user = ?", [req.params.id, username]);
+    if (!c) throw new HttpError(404, "Категория не найдена");
+    const { n } = await q.get(
+      `SELECT (SELECT COUNT(*) FROM operations o JOIN limits l ON l.id = o.limitId WHERE l.categoryId = ? AND o.user = ?)
+            + (SELECT COUNT(*) FROM operations WHERE categoryId = ? AND user = ?) AS n`,
+      [c.id, username, c.id, username],
+    );
+    if (n > 0) throw bad("По этой записи есть операции — её можно только архивировать или объединить с другой");
+    await q.run("DELETE FROM limits WHERE categoryId = ? AND user = ?", [c.id, username]);
+    await q.run("DELETE FROM categories WHERE id = ?", [c.id]);
+    return { ok: true };
   }),
 );
 
@@ -783,6 +827,20 @@ router.put(
   }),
 );
 
+router.delete(
+  "/people/:id",
+  authenticate,
+  handle(async (req) => {
+    const { username } = req.user;
+    const p = await q.get("SELECT * FROM people WHERE id = ? AND user = ?", [req.params.id, username]);
+    if (!p) throw new HttpError(404, "Человек не найден");
+    const { n } = await q.get("SELECT COUNT(*) AS n FROM debts WHERE personId = ? AND user = ?", [p.id, username]);
+    if (n > 0) throw bad("У этого человека есть долги — его можно только архивировать или объединить");
+    await q.run("DELETE FROM people WHERE id = ?", [p.id]);
+    return { ok: true };
+  }),
+);
+
 // ---------- Счета ----------
 
 router.get(
@@ -803,6 +861,16 @@ function accountBody(body) {
   return { name: parseName(name, "счета"), month: parseMonth(month), opening: n, color: color || null };
 }
 
+// Счёт по умолчанию один на пользователя, общий для всех месяцев (по названию)
+async function syncAccountDefault(username, name, flag) {
+  if (flag === undefined) return;
+  const rows = await q.all("SELECT id, name FROM accounts WHERE user = ?", [username]);
+  if (flag) await q.run("UPDATE accounts SET isDefault = 0 WHERE user = ?", [username]);
+  for (const r of rows) {
+    if (normName(r.name) === normName(name)) await q.run("UPDATE accounts SET isDefault = ? WHERE id = ?", [flag ? 1 : 0, r.id]);
+  }
+}
+
 // Цвет карточки общий для счёта во всех месяцах (счета связаны по названию)
 async function syncAccountColor(username, name, color) {
   const rows = await q.all("SELECT id, name FROM accounts WHERE user = ?", [username]);
@@ -821,6 +889,7 @@ router.post(
       [a.name, a.opening, a.month, a.color, req.user.username],
     );
     if (a.color) await syncAccountColor(req.user.username, a.name, a.color);
+    await syncAccountDefault(req.user.username, a.name, req.body.isDefault);
     return { id: r.lastID, ...a, isDeleted: 0 };
   }),
 );
@@ -838,6 +907,7 @@ router.put(
     );
     if (r.changes === 0) throw new HttpError(404, "Счет с таким ID не найден");
     await syncAccountColor(req.user.username, a.name, a.color);
+    await syncAccountDefault(req.user.username, a.name, req.body.isDefault);
     return { message: "Счет обновлен", id, ...a };
   }),
 );
@@ -1316,6 +1386,7 @@ async function rolloverPlan(username, month) {
         name: a.name,
         closing: Math.round((a.opening + a.balanceDiff) * 100) / 100,
         color: a.color ?? null,
+        isDefault: a.isDefault ? 1 : 0,
         targetId: target?.id ?? null,
         targetOpening: target?.opening ?? null,
       };
@@ -1368,8 +1439,8 @@ router.post(
           result.updatedAccounts++;
         } else {
           await q.run(
-            "INSERT INTO accounts (name, opening, month, color, isDeleted, user) VALUES (?, ?, ?, ?, 0, ?)",
-            [a.name, a.closing, plan.next, a.color, username],
+            "INSERT INTO accounts (name, opening, month, color, isDefault, isDeleted, user) VALUES (?, ?, ?, ?, ?, 0, ?)",
+            [a.name, a.closing, plan.next, a.color, a.isDefault, username],
           );
           result.createdAccounts++;
         }

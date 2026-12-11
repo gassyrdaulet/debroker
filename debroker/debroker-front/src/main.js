@@ -1,5 +1,6 @@
 import { createApp } from "vue";
 import Ic from "./components/Ic.vue";
+import MoneyInput from "./components/MoneyInput.vue";
 import App from "./App.vue";
 
 import {
@@ -84,4 +85,5 @@ const app = createApp(App);
 app.use(naive);
 
 app.component("Ic", Ic);
+app.component("MoneyInput", MoneyInput);
 app.mount("#app");

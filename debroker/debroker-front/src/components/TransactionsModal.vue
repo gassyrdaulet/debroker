@@ -1,5 +1,5 @@
 <template>
-  <n-modal v-model:show="show" :mask-closable="false">
+  <n-modal v-model:show="show" :mask-closable="false" :auto-focus="false">
     <n-card class="modal" :title="modalTitle" closable @close="close">
       <div class="form">
         <!-- Тип операции -->
@@ -103,22 +103,11 @@
         <div class="fld-row" :class="{ 'amt-fee': type === 'transfer' }">
           <label class="fld">
             <span>Сумма</span>
-            <n-input-number
-              v-model:value="amount"
-              placeholder="0"
-              :show-button="false"
-              :min="0"
-              style="width: 100%"
-              class="amount-input"
-            >
-              <template #suffix>₸</template>
-            </n-input-number>
+            <MoneyInput v-model:value="amount" big />
           </label>
           <label v-if="type === 'transfer'" class="fld">
             <span>Комиссия <i class="opt">если есть</i></span>
-            <n-input-number v-model:value="fee" placeholder="0" :show-button="false" :min="0" style="width: 100%">
-              <template #suffix>₸</template>
-            </n-input-number>
+            <MoneyInput v-model:value="fee" />
           </label>
         </div>
         <div v-if="type === 'transfer' && fee > 0" class="acc-bal">
@@ -192,9 +181,7 @@
               </div>
               <label class="fld">
                 <span>Сумма</span>
-                <n-input-number v-model:value="payAmount" :show-button="false" :min="0" :max="debt.remaining">
-                  <template #suffix>₸</template>
-                </n-input-number>
+                <MoneyInput v-model:value="payAmount" :max="debt.remaining" />
                 <div class="quick">
                   <button type="button" @click="payAmount = debt.remaining">Весь остаток</button>
                   <button type="button" @click="payAmount = Math.round(debt.remaining / 2)">Половина</button>
@@ -432,7 +419,8 @@ const selectedAccountBalance = computed(() => {
 const clearForm = () => {
   type.value = props.defaultType || "expense";
   amount.value = null;
-  accountId.value = null;
+  // счёт по умолчанию из настроек счёта
+  accountId.value = props.accounts.find((x) => x.isDefault)?.id ?? null;
   category.value = "";
   debtFrom.value = "";
   personId.value = null;
@@ -771,10 +759,6 @@ async function remove() {
 .acc-bal b {
   color: var(--ink);
 }
-.amount-input :deep(input) {
-  font-size: 18px;
-  font-weight: 800;
-}
 
 /* Погашения */
 .repay {
@@ -871,8 +855,11 @@ async function remove() {
   font-size: 12px;
   color: var(--muted);
 }
-.pay-form :deep(.n-input-number),
 .pay-form :deep(.n-base-selection) {
+  border-radius: 12px;
+  background: #fff;
+}
+.pay-form :deep(.money) {
   background: #fff;
 }
 .quick {

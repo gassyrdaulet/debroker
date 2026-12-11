@@ -1,5 +1,5 @@
 <template>
-  <n-modal v-model:show="show" :mask-closable="false">
+  <n-modal v-model:show="show" :mask-closable="false" :auto-focus="false">
     <n-card
       class="modal"
       :title="account ? 'Редактировать счёт' : 'Новый счёт'"
@@ -14,14 +14,7 @@
 
         <label class="fld">
           <span>Остаток на начало месяца</span>
-          <n-input-number
-            v-model:value="balance"
-            placeholder="0"
-            :show-button="false"
-            style="width: 100%"
-          >
-            <template #suffix>₸</template>
-          </n-input-number>
+          <MoneyInput v-model:value="balance" allow-negative />
         </label>
 
         <div class="fld">
@@ -55,6 +48,14 @@
           </div>
           <small class="note">Цвет сохранится у счёта во всех месяцах</small>
         </div>
+
+        <label class="switch-row">
+          <div>
+            <b><Ic name="check" :size="15" /> Счёт по умолчанию</b>
+            <small>Сразу выбирается в новых операциях</small>
+          </div>
+          <n-switch v-model:value="isDefault" />
+        </label>
       </div>
 
       <template #footer>
@@ -104,6 +105,7 @@ watch(show, (v) => emit("update:show", v));
 const name = ref("");
 const balance = ref(0);
 const color = ref(null);
+const isDefault = ref(false);
 const saving = ref(false);
 
 const previewStyle = computed(() => {
@@ -118,10 +120,12 @@ watch(
       name.value = "";
       balance.value = 0;
       color.value = null;
+      isDefault.value = false;
     } else {
       name.value = a.name;
       balance.value = a.opening;
       color.value = a.color || null;
+      isDefault.value = !!a.isDefault;
     }
   },
   { immediate: true },
@@ -160,6 +164,7 @@ async function save() {
       month: props.account?.month || props.month,
       opening: balance.value ?? 0,
       color: color.value,
+      isDefault: isDefault.value,
     };
     if (props.account) await editAccount(props.account.id, body);
     else await createAccount(body);

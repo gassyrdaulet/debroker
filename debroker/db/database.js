@@ -289,6 +289,14 @@ const migrations = [
       (pid, did) => q.run("UPDATE debts SET personId = ? WHERE id = ?", [pid, did]),
     );
   },
+
+  // v4: счёт по умолчанию для новых операций
+  async () => {
+    const cols = await q.all("PRAGMA table_info(accounts)");
+    if (!cols.some((c) => c.name === "isDefault")) {
+      await q.run("ALTER TABLE accounts ADD COLUMN isDefault INTEGER NOT NULL DEFAULT 0");
+    }
+  },
 ];
 
 export const ready = (async () => {

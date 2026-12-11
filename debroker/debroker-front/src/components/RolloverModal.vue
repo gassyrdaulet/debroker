@@ -1,5 +1,5 @@
 <template>
-  <n-modal v-model:show="show" :mask-closable="false">
+  <n-modal v-model:show="show" :mask-closable="false" :auto-focus="false">
     <n-card class="modal" title="Перенос на следующий месяц" closable @close="show = false">
       <div v-if="loading" class="center pad"><n-spin /></div>
 

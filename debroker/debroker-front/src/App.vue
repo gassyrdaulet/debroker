@@ -143,6 +143,7 @@
             :limits="limits"
             :categories="categories"
             @updateAll="onRegistryChanged"
+            @registryChanged="loadRegistries"
           />
           <TransactionsModal
             v-model:show="transactionsModal"
