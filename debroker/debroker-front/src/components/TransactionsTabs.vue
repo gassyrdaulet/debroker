@@ -46,6 +46,11 @@
         </div>
       </div>
 
+      <div v-if="presetCategory && (currentTab === 'expenses' || currentTab === 'income')" class="preset">
+        <span>{{ currentTab === "income" ? "Источник" : "Категория" }}: <b>{{ presetCategory.name }}</b></span>
+        <button type="button" aria-label="Сбросить" @click="presetCategory = null"><Ic name="close" :size="14" /></button>
+      </div>
+
       <div v-if="tabSum !== null" class="tab-sum">
         <span>{{ filteredOperations.length }} {{ plural(filteredOperations.length) }}</span>
         <b class="num">{{ fmtMoney(tabSum) }}</b>
@@ -116,6 +121,8 @@ const tabTypeMap = {
 };
 
 const filter = ref("");
+// категория из справочника — фильтр по её id, а не по названию
+const presetCategory = ref(null);
 const selectedAccount = ref(null);
 const selectedLimit = ref(null);
 const debtFilter = ref("all");
@@ -170,7 +177,20 @@ const props = defineProps({
     type: Array,
     default: () => [],
   },
+  preset: { type: Object, default: null }, // { tab, categoryId, name }
 });
+
+watch(
+  () => props.preset,
+  (p) => {
+    if (!p) return;
+    currentTab.value = p.tab;
+    filter.value = "";
+    selectedLimit.value = null;
+    presetCategory.value = p.categoryId ? { id: p.categoryId, name: p.name } : null;
+  },
+  { immediate: true },
+);
 
 const sortFields = [
   { label: "Дата", value: "date" },
@@ -303,6 +323,10 @@ const filteredOperations = computed(() => {
 
   if (selectedAccount.value) {
     data = data.filter((o) => o.accountId === selectedAccount.value);
+  }
+
+  if (presetCategory.value && (currentTab.value === "expenses" || currentTab.value === "income")) {
+    data = data.filter((o) => o.categoryId === presetCategory.value.id);
   }
 
   if (selectedLimit.value && currentTab.value === "expenses") {
@@ -479,5 +503,33 @@ const tabSum = computed(() => {
   padding: 28px 0 12px;
   text-align: center;
   color: var(--muted);
+}
+.preset {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0 0 10px;
+  padding: 8px 8px 8px 14px;
+  border-radius: 12px;
+  background: var(--info-soft);
+  color: var(--info);
+  font-size: 13px;
+  font-weight: 600;
+}
+.preset b {
+  font-weight: 800;
+}
+.preset button {
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.7);
+  color: var(--info);
+  cursor: pointer;
 }
 </style>

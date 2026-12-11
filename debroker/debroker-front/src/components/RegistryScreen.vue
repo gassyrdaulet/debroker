@@ -121,16 +121,36 @@
 
             <template v-else>
               <div v-if="!histLoading && !history.length" class="none">Ещё не использовалась</div>
-              <div v-for="m in history" :key="m.month" class="hrow static">
-                <span class="hrow-main">
-                  <b>{{ monthLabel(m.month) }}</b>
-                  <small>{{ m.count }} {{ plural(m.count, "запись", "записи", "записей") }}</small>
-                </span>
-                <span class="hrow-right num col">
-                  <b :class="{ neg: tab === 'expense' && m.plan > 1 && m.fact > m.plan }">{{ fmtMoney(m.fact) }}</b>
-                  <small v-if="m.plan > 1">план {{ fmtMoney(m.plan) }}</small>
-                </span>
-              </div>
+              <template v-for="m in history" :key="m.month">
+                <button type="button" class="hrow month" :class="{ open: openMonth === m.month }" @click="toggleMonth(m.month)">
+                  <span class="hrow-main">
+                    <b>{{ monthLabel(m.month) }}</b>
+                    <small>{{ m.count }} {{ plural(m.count, "запись", "записи", "записей") }}</small>
+                  </span>
+                  <span class="hrow-right num col">
+                    <b :class="{ neg: tab === 'expense' && m.plan > 1 && m.fact > m.plan }">{{ fmtMoney(m.fact) }}</b>
+                    <small v-if="m.plan > 1">план {{ fmtMoney(m.plan) }}</small>
+                  </span>
+                  <Ic name="chevronDown" :size="16" class="hchev" />
+                </button>
+                <div v-if="openMonth === m.month" class="mops">
+                  <div v-if="monthLoading" class="mops-none">Загрузка…</div>
+                  <div v-else-if="!monthOps.length" class="mops-none">Операций нет — только план</div>
+                  <button v-for="op in monthOps" :key="op.id" type="button" class="mop" @click="emit('openOp', op)">
+                    <span class="mop-main">
+                      <b>{{ op.comment || "Без комментария" }}</b>
+                      <small>{{ fmtDay(op.date) }}<template v-if="op.accountName"> · {{ op.accountName }}</template></small>
+                    </span>
+                    <b class="num" :class="tab === 'income' ? 'pos' : ''">{{ tab === "income" ? "+" : "" }}{{ fmtMoney(op.amount) }}</b>
+                    <Ic name="edit" :size="15" class="mop-ic" />
+                  </button>
+                  <button type="button" class="mops-all" @click="openWholeMonth(m.month)">
+                    <Ic name="calendar" :size="15" />
+                    Открыть {{ monthLabel(m.month).toLowerCase() }} в операциях
+                    <Ic name="chevronRight" :size="15" />
+                  </button>
+                </div>
+              </template>
             </template>
           </div>
 
@@ -189,6 +209,7 @@ import {
   editPerson,
   mergePerson,
   getPersonDebts,
+  getOperations,
   deleteCategory,
   deletePerson,
 } from "../api";
@@ -197,8 +218,9 @@ const props = defineProps({
   categories: { type: Array, default: () => [] },
   people: { type: Array, default: () => [] },
   initial: Object, // { tab, id } — открыть запись сразу
+  dataVersion: { type: Number, default: 0 },
 });
-const emit = defineEmits(["changed", "openDebt"]);
+const emit = defineEmits(["changed", "openDebt", "openOp", "openMonth", "initialUsed"]);
 const message = useMessage();
 
 const TABS = [
@@ -289,7 +311,59 @@ const personDebts = ref([]);
 const mergeOpen = ref(false);
 const mergeInto = ref(null);
 
+// Операции записи за выбранный месяц
+const openMonth = ref(null);
+const monthOps = ref([]);
+const monthLoading = ref(false);
+const pad = (n) => String(n).padStart(2, "0");
+async function loadMonthOps(month) {
+  const m = Number(month.slice(0, 2));
+  const y = Number(month.slice(2));
+  const last = new Date(y, m, 0).getDate();
+  const id = item.value?.id;
+  const type = tab.value === "income" ? "income" : "expense";
+  monthLoading.value = true;
+  try {
+    const ops = await getOperations(`${y}-${pad(m)}-01`, `${y}-${pad(m)}-${pad(last)}`);
+    if (openMonth.value !== month || item.value?.id !== id) return;
+    monthOps.value = ops
+      .filter((o) => o.type === type && o.categoryId === id)
+      .sort((a, b) => String(b.date).localeCompare(String(a.date)));
+  } finally {
+    monthLoading.value = false;
+  }
+}
+function toggleMonth(month) {
+  if (openMonth.value === month) {
+    openMonth.value = null;
+    return;
+  }
+  openMonth.value = month;
+  monthOps.value = [];
+  loadMonthOps(month);
+}
+function openWholeMonth(month) {
+  itemOpen.value = false;
+  emit("openMonth", { month, kind: tab.value, categoryId: item.value.id, name: item.value.name });
+}
+const fmtDay = (s) =>
+  new Date(String(s).replace(" ", "T")).toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+
+// после правки операции — обновить историю и раскрытый месяц
+watch(
+  () => props.dataVersion,
+  async () => {
+    if (!itemOpen.value || !item.value || tab.value === "people") return;
+    const id = item.value.id;
+    const h = await getCategoryHistory(id);
+    if (item.value?.id === id) history.value = h.months;
+    if (openMonth.value) loadMonthOps(openMonth.value);
+  },
+);
+
 async function openItem(it) {
+  openMonth.value = null;
+  monthOps.value = [];
   item.value = it;
   editName.value = it.name;
   editRecurring.value = !!it.recurring;
@@ -315,6 +389,7 @@ watch(
     tab.value = v.tab;
     const it = listOf(v.tab).find((x) => x.id === v.id);
     if (it) openItem(it);
+    emit("initialUsed"); // открываем один раз, а не при каждом заходе
   },
   { immediate: true },
 );
@@ -656,7 +731,7 @@ function plural(n, one, few, many) {
   padding: 14px;
 }
 .hist {
-  max-height: 300px;
+  max-height: 56vh;
   overflow-y: auto;
 }
 .hrow {
@@ -730,6 +805,95 @@ function plural(n, one, few, many) {
   font-size: 13px;
   font-weight: 700;
   color: var(--neg);
+  cursor: pointer;
+}
+.hrow.month {
+  cursor: pointer;
+}
+.hrow.month .hrow-right {
+  color: var(--ink);
+}
+.hrow.month.open {
+  background: var(--field);
+}
+.hchev {
+  flex-shrink: 0;
+  color: var(--muted);
+  transition: transform 0.15s;
+}
+.hrow.month.open .hchev {
+  transform: rotate(180deg);
+}
+.mops {
+  display: flex;
+  flex-direction: column;
+  padding: 0 10px 10px;
+  background: var(--field);
+}
+.mops-none {
+  padding: 8px 4px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.mop {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  margin-top: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  font: inherit;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+.mop-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.mop-main b {
+  font-size: 13.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mop-main small {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.mop > b {
+  flex-shrink: 0;
+  font-size: 13.5px;
+  font-weight: 800;
+  white-space: nowrap;
+}
+.mop-ic {
+  flex-shrink: 0;
+  color: var(--muted);
+}
+.mops-all {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  margin-top: 8px;
+  padding: 10px;
+  border: 1px dashed var(--line-strong, #c9c7bf);
+  border-radius: 12px;
+  background: none;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink);
   cursor: pointer;
 }
 .merge-open {

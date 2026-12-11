@@ -75,6 +75,7 @@
                 :transfers="transfers"
                 :debts="debts"
                 :debtPayments="debtPayments"
+                :preset="opsPreset"
                 @tab="(t) => (opsType = t)"
                 @setModalOpen="openTransaction"
               />
@@ -90,8 +91,12 @@
                 :categories="categories"
                 :people="people"
                 :initial="registryTarget"
+                :data-version="dataVersion"
+                @initialUsed="registryTarget = null"
                 @changed="onRegistryChanged"
                 @openDebt="(d) => openTransaction(d)"
+                @openOp="(op) => openTransaction(op)"
+                @openMonth="openMonthFromRegistry"
               />
 
               <!-- Новая операция -->
@@ -303,6 +308,17 @@ watch(currentPage, (v) => {
   window.scrollTo({ top: 0 });
 });
 const opsType = ref("expense");
+// фильтр, с которым открыть вкладку «Операции» (из справочника)
+const opsPreset = ref(null);
+// растёт после каждой загрузки данных — чтобы открытые экраны обновились
+const dataVersion = ref(0);
+function openMonthFromRegistry({ month, kind, categoryId, name }) {
+  const m = Number(month.slice(0, 2)) - 1;
+  const y = Number(month.slice(2));
+  applyPeriod(new Date(y, m, 1).valueOf(), new Date(y, m + 1, 0).valueOf());
+  opsPreset.value = { tab: kind === "income" ? "income" : "expenses", categoryId, name, at: Date.now() };
+  currentPage.value = "ops";
+}
 
 // ---------- Справочники ----------
 const categories = ref([]);
@@ -471,6 +487,7 @@ const updateAll = async (start = startDate.value, end = endDate.value, manual = 
     debts.value = db.map((v) => Object.assign({}, v, { type: "debt" }));
     debtPayments.value = pays.map((v) => Object.assign({}, v, { type: "debtPayment" }));
     loaded.value = true;
+    dataVersion.value++;
     if (manual || people.value.length) loadRegistries(); // балансы людей меняются с долгами
     if (manual) message.success("Данные обновлены", { duration: 1500 });
   } catch (e) {
