@@ -50,14 +50,16 @@ const props = defineProps({
   },
 });
 
-// totalDebt — движение денег по долгам за период (займы минус погашения)
+// totalDebt — движение денег по долгам за период (займы минус погашения),
+// totalAdjust — ручные корректировки остатков счетов внутри периода
 const balance = computed(
   () =>
     props.totals.totalOpenings +
     props.totals.totalIncome +
     (props.totals.totalInflow || 0) -
     props.totals.totalExpense +
-    props.totals.totalDebt,
+    props.totals.totalDebt +
+    (props.totals.totalAdjust || 0),
 );
 </script>
 

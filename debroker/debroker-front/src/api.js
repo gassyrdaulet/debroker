@@ -70,16 +70,36 @@ export const getAccounts = async (from, to) => {
   return data;
 };
 
+export const getAccount = async (id) => {
+  const { data } = await api.get("/api/accounts/" + id);
+  return data;
+};
+
+// { name, color, isDefault, balance, date } — balance: начальный остаток
 export const createAccount = async (account) => {
-  await api.post("/api/accounts", account);
+  const { data } = await api.post("/api/accounts", account);
+  return data;
 };
 
+// balance (необязательно) — фактический остаток на момент date, разница станет корректировкой
 export const editAccount = async (id, account) => {
-  await api.put("/api/accounts/" + id, account);
+  const { data } = await api.put("/api/accounts/" + id, account);
+  return data;
 };
 
-export const deleteAccount = async (id) => {
-  await api.delete("/api/accounts/" + id);
+// Без записей — удаляется, с записями — уходит в архив
+export const deleteAccount = async (id, date) => {
+  const { data } = await api.delete("/api/accounts/" + id, { params: { date } });
+  return data;
+};
+
+export const mergeAccount = async (id, into) => {
+  const { data } = await api.post("/api/accounts/" + id + "/merge", { into });
+  return data;
+};
+
+export const deleteAdjustment = async (id) => {
+  await api.delete("/api/adjustments/" + id);
 };
 
 export const getLimits = async (from, to) => {

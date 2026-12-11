@@ -4,6 +4,14 @@
       <h3>План месяца</h3>
       <div class="sec-actions">
         <button
+          v-if="limits.length"
+          class="ghost-btn"
+          title="Перенести план в следующий месяц"
+          @click="emit('rollover')"
+        >
+          <Ic name="forward" :size="18" />
+        </button>
+        <button
           class="ghost-btn"
           title="Вид"
           @click="viewMode = viewMode === 'list' ? 'scroll' : 'list'"
@@ -197,7 +205,7 @@
 import { ref, computed, watch } from "vue";
 import { fmtMoney } from "../utils";
 
-const emit = defineEmits(["edit", "add"]);
+const emit = defineEmits(["edit", "add", "rollover"]);
 
 const props = defineProps({
   limits: { type: Array, default: () => [] },

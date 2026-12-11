@@ -1,6 +1,6 @@
 <template>
   <n-modal v-model:show="show" :mask-closable="false" :auto-focus="false">
-    <n-card class="modal" title="Перенос на следующий месяц" closable @close="show = false">
+    <n-card class="modal" title="Перенос плана на следующий месяц" closable @close="show = false">
       <div v-if="loading" class="center pad"><n-spin /></div>
 
       <div v-else-if="data" class="form">
@@ -8,26 +8,6 @@
           <span>{{ label(data.month) }}</span>
           <Ic name="forward" :size="18" />
           <span>{{ label(data.next) }}</span>
-        </div>
-
-        <!-- Счета -->
-        <div class="block">
-          <div class="block-head">
-            <b>Счета</b>
-            <small>остаток на конец месяца станет начальным</small>
-          </div>
-          <div v-if="!data.accounts.length" class="none">В этом месяце нет счетов</div>
-          <label v-for="a in data.accounts" :key="a.id" class="item">
-            <n-checkbox v-model:checked="accSel[a.id]" />
-            <div class="item-main">
-              <div class="item-name">{{ a.name }}</div>
-              <div v-if="a.targetId" class="item-sub" :class="{ diff: differs(a) }">
-                {{ differs(a) ? "сейчас " + fmtMoney(a.targetOpening) + " — обновится" : "уже перенесён" }}
-              </div>
-              <div v-else class="item-sub">новый счёт</div>
-            </div>
-            <b class="num">{{ fmtMoney(a.closing) }}</b>
-          </label>
         </div>
 
         <!-- Категории и источники месяца -->
@@ -53,8 +33,8 @@
         <div class="note">
           <Ic name="handshake" :size="16" />
           <span>
-            Долги переносить не нужно: непогашенные долги сами видны в следующих месяцах,
-            пока вы не запишете погашение.
+            Счета и долги переносить не нужно: остатки счетов и непогашенные долги
+            сами переходят в следующие месяцы.
           </span>
         </div>
       </div>
@@ -94,11 +74,9 @@ const show = computed({
 const loading = ref(false);
 const saving = ref(false);
 const data = ref(null);
-const accSel = reactive({});
 const planSel = reactive({});
 
 const label = (m) => formatMonthYear(m);
-const differs = (a) => a.targetId && Math.abs(a.targetOpening - a.closing) > 0.005;
 
 watch(
   () => props.show,
@@ -109,10 +87,7 @@ watch(
     data.value = null;
     try {
       const d = await getRollover(props.month);
-      for (const k of Object.keys(accSel)) delete accSel[k];
       for (const k of Object.keys(planSel)) delete planSel[k];
-      // по умолчанию: новые счета и те, у которых остаток не совпадает
-      d.accounts.forEach((a) => (accSel[a.id] = !a.targetId || differs(a)));
       d.plans.forEach((p) => (planSel[p.id] = !p.exists && !!p.recurring));
       data.value = d;
     } finally {
@@ -131,10 +106,7 @@ const groups = computed(() => {
 
 const selectedCount = computed(() => {
   if (!data.value) return 0;
-  return (
-    data.value.accounts.filter((a) => accSel[a.id]).length +
-    data.value.plans.filter((p) => planSel[p.id] && !p.exists).length
-  );
+  return data.value.plans.filter((p) => planSel[p.id] && !p.exists).length;
 });
 
 async function apply() {
@@ -143,12 +115,9 @@ async function apply() {
   try {
     const r = await doRollover({
       month: data.value.month,
-      accountIds: data.value.accounts.filter((a) => accSel[a.id]).map((a) => a.id),
       planIds: data.value.plans.filter((p) => planSel[p.id]).map((p) => p.id),
     });
     const parts = [];
-    if (r.createdAccounts) parts.push(`счетов создано: ${r.createdAccounts}`);
-    if (r.updatedAccounts) parts.push(`остатков обновлено: ${r.updatedAccounts}`);
     if (r.createdPlans) parts.push(`категорий: ${r.createdPlans}`);
     message.success(`Перенесено в ${label(r.next)}` + (parts.length ? ` — ${parts.join(", ")}` : ""), {
       duration: 4000,

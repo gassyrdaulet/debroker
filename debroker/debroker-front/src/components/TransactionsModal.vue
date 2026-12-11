@@ -338,8 +338,9 @@ const modalTitle = computed(() => {
 // ---------- Списки выбора ----------
 const shortMonth = (m) => (m ? formatMonthYearShort(m) : "");
 
+// архивные счета в новых операциях не предлагаются
 const currentAccountOptions = computed(() =>
-  props.accounts.map(({ id, name }) => ({ label: name, value: id })),
+  props.accounts.filter((a) => !a.isArchived).map(({ id, name }) => ({ label: name, value: id })),
 );
 
 // если запись ссылается на счёт/план другого месяца — добавляем его в список
@@ -352,7 +353,7 @@ const accountValues = computed(() => {
   return withExtra(
     currentAccountOptions.value,
     t?.accountId,
-    t?.accountName && `${t.accountName} · ${shortMonth(t.accountMonth)}`,
+    t?.accountName,
   );
 });
 const accountToValues = computed(() => {
@@ -360,7 +361,7 @@ const accountToValues = computed(() => {
   return withExtra(
     currentAccountOptions.value,
     t?.accountToId,
-    t?.accountToName && `${t.accountToName} · ${shortMonth(t.accountToMonth)}`,
+    t?.accountToName,
   );
 });
 const limitValues = computed(() => {

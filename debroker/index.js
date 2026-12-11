@@ -164,69 +164,63 @@ const isBlank = (v) => v === null || v === undefined || v === "";
 
 // ---------- Расчёты ----------
 
-// Движение денег по счетам за период. Долги считаются по дате возникновения,
-// погашения — по своей дате, поэтому прошлые периоды не меняются задним числом.
-async function accountsWithBalance(username, months, from, exclusiveTo) {
+// Движения денег по счетам (дельты со знаком) — общий источник для остатков.
+// Долги считаются по дате возникновения, погашения — по своей дате.
+// Даты исторически бывают и с 'T', и с пробелом — приводим к одному виду,
+// иначе '…-30T14:00' при сравнении строк окажется позже '…-30 23:59:59'.
+const MOVES_SQL = `SELECT acc, REPLACE(date, 'T', ' ') AS date, delta, adj FROM (
+  SELECT accountId AS acc, date, CASE WHEN type = 'expense' THEN -amount ELSE amount END AS delta, 0 AS adj
+    FROM operations WHERE user = $u AND accountId IS NOT NULL
+  UNION ALL SELECT accountId, date, -(amount + COALESCE(fee, 0)), 0 FROM transfers WHERE user = $u AND accountId IS NOT NULL
+  UNION ALL SELECT accountToId, date, amount, 0 FROM transfers WHERE user = $u AND accountToId IS NOT NULL
+  UNION ALL SELECT accountId, date, CASE WHEN direction = 'lent' THEN -amount ELSE amount END, 0
+    FROM debts WHERE user = $u AND accountId IS NOT NULL
+  UNION ALL SELECT p.accountId, p.date, CASE WHEN d.direction = 'lent' THEN p.amount ELSE -p.amount END, 0
+    FROM debt_payments p JOIN debts d ON d.id = p.debtId
+    WHERE p.user = $u AND p.accountId IS NOT NULL AND p.forgiven = 0
+  UNION ALL SELECT accountId, date, amount, 1 FROM account_adjustments WHERE user = $u
+)`;
+
+// Корректировка, датированная ровно началом дня периода ("YYYY-MM-DD 00:00:00"),
+// — это остаток на начало: она входит в opening, а не в движение периода.
+const startStamp = (day) => day + " 00:00:00";
+
+// Счета с остатком на начало периода (opening) и движением за период (balanceDiff).
+// Архивные показываются, только если в периоде по ним что-то было.
+async function accountsWithBalance(username, from, exclusiveTo) {
   const rows = await q.all(
     `
-    SELECT
-      a.*,
-      COALESCE(o.sumIn, 0)
-      - COALESCE(o.sumExpense, 0)
-      + COALESCE(d.sumDebt, 0)
-      + COALESCE(p.sumPay, 0)
-      - COALESCE(t1.sumOut, 0)
-      + COALESCE(t2.sumIn, 0) AS balanceDiff
+    WITH m AS (${MOVES_SQL})
+    SELECT a.id, a.name, a.color, a.isDefault, a.isArchived, a.month AS since,
+      COALESCE(SUM(CASE WHEN m.date < $from OR (m.adj = 1 AND m.date <= $fromStamp) THEN m.delta END), 0) AS opening,
+      COALESCE(SUM(CASE WHEN m.date < $to AND NOT (m.date < $from OR (m.adj = 1 AND m.date <= $fromStamp)) THEN m.delta END), 0) AS balanceDiff,
+      COUNT(m.acc) AS movesTotal,
+      COUNT(CASE WHEN m.date < $to THEN 1 END) AS movesBefore
     FROM accounts a
-    LEFT JOIN (
-      SELECT accountId,
-        SUM(CASE WHEN type IN ('income', 'inflow') THEN amount END) AS sumIn,
-        SUM(CASE WHEN type = 'expense' THEN amount END) AS sumExpense
-      FROM operations
-      WHERE date >= ? AND date < ? AND user = ?
-      GROUP BY accountId
-    ) o ON o.accountId = a.id
-    LEFT JOIN (
-      SELECT accountId,
-        SUM(CASE WHEN direction = 'lent' THEN -amount ELSE amount END) AS sumDebt
-      FROM debts
-      WHERE date >= ? AND date < ? AND user = ?
-      GROUP BY accountId
-    ) d ON d.accountId = a.id
-    LEFT JOIN (
-      SELECT dp.accountId,
-        SUM(CASE WHEN dd.direction = 'lent' THEN dp.amount ELSE -dp.amount END) AS sumPay
-      FROM debt_payments dp
-      JOIN debts dd ON dd.id = dp.debtId
-      WHERE dp.date >= ? AND dp.date < ? AND dp.user = ? AND dp.forgiven = 0
-      GROUP BY dp.accountId
-    ) p ON p.accountId = a.id
-    LEFT JOIN (
-      SELECT accountId, SUM(amount + COALESCE(fee, 0)) AS sumOut
-      FROM transfers
-      WHERE date >= ? AND date < ? AND user = ?
-      GROUP BY accountId
-    ) t1 ON t1.accountId = a.id
-    LEFT JOIN (
-      SELECT accountToId, SUM(amount) AS sumIn
-      FROM transfers
-      WHERE date >= ? AND date < ? AND user = ?
-      GROUP BY accountToId
-    ) t2 ON t2.accountToId = a.id
-    WHERE a.month IN (${marks(months)}) AND a.isDeleted = 0 AND a.user = ?
+    LEFT JOIN m ON m.acc = a.id
+    WHERE a.user = $u AND a.isDeleted = 0
+    GROUP BY a.id
     `,
-    [
-      ...[from, exclusiveTo, username],
-      ...[from, exclusiveTo, username],
-      ...[from, exclusiveTo, username],
-      ...[from, exclusiveTo, username],
-      ...[from, exclusiveTo, username],
-      ...months,
-      username,
-    ],
+    { $u: username, $from: from, $fromStamp: startStamp(from), $to: exclusiveTo },
   );
-  rows.sort((a, b) => parseInt(a.month) - parseInt(b.month) || a.id - b.id);
-  return rows;
+  const r2 = (n) => Math.round(n * 100) / 100;
+  return rows
+    .map((a) => ({ ...a, opening: r2(a.opening), balanceDiff: r2(a.balanceDiff) }))
+    .filter((a) => {
+      if (a.movesTotal > 0 && a.movesBefore === 0) return false; // счёт появился позже периода
+      if (!a.isArchived) return true;
+      return Math.abs(a.opening) >= 0.005 || Math.abs(a.balanceDiff) >= 0.005;
+    })
+    .sort((a, b) => a.isArchived - b.isArchived || a.id - b.id);
+}
+
+// Остаток счёта на момент date (включительно)
+async function balanceAt(username, accountId, date) {
+  const r = await q.get(
+    `WITH m AS (${MOVES_SQL}) SELECT COALESCE(SUM(delta), 0) AS v FROM m WHERE acc = $a AND date <= $d`,
+    { $u: username, $a: accountId, $d: date },
+  );
+  return Math.round(r.v * 100) / 100;
 }
 
 // ---------- Авторизация ----------
@@ -314,17 +308,22 @@ router.get(
        WHERE month IN (${marks(months)}) AND isDeleted = 0 AND user = ?`,
       [...months, username],
     );
-    const accounts = await q.get(
-      `SELECT COALESCE(SUM(opening), 0) AS totalOpenings FROM accounts
-       WHERE month IN (${marks(months)}) AND isDeleted = 0 AND user = ?`,
-      [...months, username],
+    // остаток всех счетов на начало периода
+    const accs = await accountsWithBalance(username, from, exclusiveTo);
+    const totalOpenings = Math.round(accs.reduce((s, a) => s + a.opening, 0) * 100) / 100;
+    // корректировки остатков внутри периода (не доход и не расход, но меняют баланс)
+    const adjust = await q.get(
+      `SELECT COALESCE(SUM(amount), 0) AS v FROM account_adjustments
+       WHERE user = ? AND date > ? AND date < ?`,
+      [username, startStamp(from), exclusiveTo],
     );
 
     return {
       ...ops,
       totalExpense: ops.totalExpense + fees.v,
       totalFees: fees.v,
-      totalOpenings: accounts.totalOpenings,
+      totalOpenings,
+      totalAdjust: Math.round(adjust.v * 100) / 100,
       totalLimits: limits.totalLimits,
       totalIncomePlan: limits.totalIncomePlan,
       // поток денег по долгам за период: входит в баланс
@@ -847,80 +846,248 @@ router.get(
   "/accounts",
   authenticate,
   handle(async (req) => {
-    const { from, exclusiveTo, months } = period(req.query);
-    return accountsWithBalance(req.user.username, months, from, exclusiveTo);
+    const { from, exclusiveTo } = period(req.query);
+    return accountsWithBalance(req.user.username, from, exclusiveTo);
   }),
 );
 
-function accountBody(body) {
-  const { name, month, opening, color } = body;
-  if (!name || !month || isBlank(opening)) throw bad("Не все поля заполнены");
-  const n = parseFloat(opening);
-  if (isNaN(n)) throw bad("Остаток должен быть числом");
+// Местное время сервера в формате БД
+const localStamp = (d = new Date()) => {
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+};
+const r2 = (n) => Math.round(n * 100) / 100;
+
+async function getAccount(username, id) {
+  const a = await q.get("SELECT * FROM accounts WHERE id = ? AND user = ? AND isDeleted = 0", [id, username]);
+  if (!a) throw new HttpError(404, "Счёт не найден");
+  return a;
+}
+const accountId = (v) => {
+  const id = parseInt(v);
+  if (isNaN(id)) throw bad("Некорректный ID");
+  return id;
+};
+const parseColor = (color) => {
   if (color && !/^[a-z]{2,16}$/.test(color)) throw bad("Некорректный цвет");
-  return { name: parseName(name, "счета"), month: parseMonth(month), opening: n, color: color || null };
-}
+  return color || null;
+};
+const parseBalance = (v) => {
+  if (isBlank(v)) return null;
+  const n = parseFloat(v);
+  if (isNaN(n)) throw bad("Остаток должен быть числом");
+  return r2(n);
+};
 
-// Счёт по умолчанию один на пользователя, общий для всех месяцев (по названию)
-async function syncAccountDefault(username, name, flag) {
+async function setDefault(username, id, flag) {
   if (flag === undefined) return;
-  const rows = await q.all("SELECT id, name FROM accounts WHERE user = ?", [username]);
   if (flag) await q.run("UPDATE accounts SET isDefault = 0 WHERE user = ?", [username]);
-  for (const r of rows) {
-    if (normName(r.name) === normName(name)) await q.run("UPDATE accounts SET isDefault = ? WHERE id = ?", [flag ? 1 : 0, r.id]);
-  }
+  await q.run("UPDATE accounts SET isDefault = ? WHERE id = ? AND user = ?", [flag ? 1 : 0, id, username]);
 }
 
-// Цвет карточки общий для счёта во всех месяцах (счета связаны по названию)
-async function syncAccountColor(username, name, color) {
-  const rows = await q.all("SELECT id, name FROM accounts WHERE user = ?", [username]);
-  for (const r of rows) {
-    if (normName(r.name) === normName(name)) await q.run("UPDATE accounts SET color = ? WHERE id = ?", [color, r.id]);
-  }
+// Привести остаток счёта на момент date к сумме balance корректировкой
+async function adjustTo(username, id, balance, date, kind, comment) {
+  const current = await balanceAt(username, id, date);
+  const diff = r2(balance - current);
+  if (Math.abs(diff) < 0.005) return 0;
+  await q.run(
+    "INSERT INTO account_adjustments (accountId, amount, date, kind, comment, user) VALUES (?, ?, ?, ?, ?, ?)",
+    [id, diff, date, kind, comment, username],
+  );
+  return diff;
 }
+
+// Сколько записей ссылается на счёт
+async function accountRefs(id) {
+  const r = await q.get(
+    `SELECT
+      (SELECT COUNT(*) FROM operations WHERE accountId = $id) +
+      (SELECT COUNT(*) FROM transfers WHERE accountId = $id OR accountToId = $id) +
+      (SELECT COUNT(*) FROM debts WHERE accountId = $id) +
+      (SELECT COUNT(*) FROM debt_payments WHERE accountId = $id) AS n`,
+    { $id: id },
+  );
+  return r.n;
+}
+
+// Карточка счёта: остаток сейчас, корректировки, все счета для объединения
+router.get(
+  "/accounts/:id",
+  authenticate,
+  handle(async (req) => {
+    const { username } = req.user;
+    const a = await getAccount(username, accountId(req.params.id));
+    const adjustments = await q.all(
+      "SELECT id, amount, date, kind, comment FROM account_adjustments WHERE accountId = ? AND user = ? ORDER BY date DESC, id DESC",
+      [a.id, username],
+    );
+    const others = await q.all(
+      "SELECT id, name, isArchived FROM accounts WHERE user = ? AND isDeleted = 0 AND id <> ? ORDER BY isArchived, name COLLATE NOCASE",
+      [username, a.id],
+    );
+    return {
+      ...a,
+      balanceNow: await balanceAt(username, a.id, localStamp()),
+      refs: await accountRefs(a.id),
+      adjustments,
+      others,
+    };
+  }),
+);
 
 router.post(
   "/accounts",
   authenticate,
   handle(async (req) => {
-    const a = accountBody(req.body);
+    const { username } = req.user;
+    const name = parseName(req.body.name, "счета");
+    const color = parseColor(req.body.color);
+    const balance = parseBalance(req.body.balance) ?? 0;
+    const date = req.body.date ? parseDateTime(req.body.date) : localStamp();
+    const month = date.slice(5, 7) + date.slice(0, 4);
     const r = await q.run(
-      "INSERT INTO accounts (name, opening, month, color, isDeleted, user) VALUES (?, ?, ?, ?, 0, ?)",
-      [a.name, a.opening, a.month, a.color, req.user.username],
+      "INSERT INTO accounts (name, opening, month, color, isDefault, isArchived, isDeleted, user) VALUES (?, 0, ?, ?, 0, 0, 0, ?)",
+      [name, month, color, username],
     );
-    if (a.color) await syncAccountColor(req.user.username, a.name, a.color);
-    await syncAccountDefault(req.user.username, a.name, req.body.isDefault);
-    return { id: r.lastID, ...a, isDeleted: 0 };
+    if (balance) await adjustTo(username, r.lastID, balance, date, "initial", "Начальный остаток");
+    await setDefault(username, r.lastID, req.body.isDefault);
+    return { id: r.lastID, name, color };
   }),
 );
 
+// Изменение счёта. balance (необязательно) — фактический остаток на момент date:
+// разница с расчётным запишется корректировкой.
 router.put(
   "/accounts/:id",
   authenticate,
   handle(async (req) => {
-    const id = parseInt(req.params.id);
-    if (isNaN(id)) throw bad("Некорректный ID");
-    const a = accountBody(req.body);
-    const r = await q.run(
-      "UPDATE accounts SET name = ?, opening = ?, month = ?, color = ? WHERE id = ? AND user = ?",
-      [a.name, a.opening, a.month, a.color, id, req.user.username],
-    );
-    if (r.changes === 0) throw new HttpError(404, "Счет с таким ID не найден");
-    await syncAccountColor(req.user.username, a.name, a.color);
-    await syncAccountDefault(req.user.username, a.name, req.body.isDefault);
-    return { message: "Счет обновлен", id, ...a };
+    const { username } = req.user;
+    const a = await getAccount(username, accountId(req.params.id));
+    const name = parseName(req.body.name ?? a.name, "счета");
+    const color = req.body.color === undefined ? a.color : parseColor(req.body.color);
+    const isArchived = req.body.isArchived === undefined ? a.isArchived : req.body.isArchived ? 1 : 0;
+    const balance = parseBalance(req.body.balance);
+    const date = req.body.date ? parseDateTime(req.body.date) : localStamp();
+    await q.exec("BEGIN");
+    try {
+      await q.run("UPDATE accounts SET name = ?, color = ?, isArchived = ? WHERE id = ?", [name, color, isArchived, a.id]);
+      if (isArchived) await q.run("UPDATE accounts SET isDefault = 0 WHERE id = ?", [a.id]);
+      else await setDefault(username, a.id, req.body.isDefault);
+      let adjusted = 0;
+      if (balance !== null) {
+        adjusted = await adjustTo(username, a.id, balance, date, "manual", parseComment(req.body.comment) || "Корректировка остатка");
+      }
+      await q.exec("COMMIT");
+      return { id: a.id, name, color, isArchived, adjusted };
+    } catch (e) {
+      await q.exec("ROLLBACK").catch(() => {});
+      throw e;
+    }
   }),
 );
 
+// Удаление: счёт без записей удаляется совсем, со записями — уходит в архив,
+// а ненулевой остаток списывается корректировкой (история не меняется).
 router.delete(
   "/accounts/:id",
   authenticate,
   handle(async (req) => {
-    await q.run("UPDATE accounts SET isDeleted = 1 WHERE id = ? AND user = ?", [
-      req.params.id,
+    const { username } = req.user;
+    const a = await getAccount(username, accountId(req.params.id));
+    if ((await accountRefs(a.id)) === 0) {
+      await q.run("DELETE FROM account_adjustments WHERE accountId = ?", [a.id]);
+      await q.run("DELETE FROM accounts WHERE id = ?", [a.id]);
+      return { deleted: true };
+    }
+    const date = req.query.date ? parseDateTime(req.query.date) : localStamp();
+    await q.exec("BEGIN");
+    try {
+      const written = await adjustTo(username, a.id, 0, date, "archive", "Списание остатка при архивации");
+      await q.run("UPDATE accounts SET isArchived = 1, isDefault = 0 WHERE id = ?", [a.id]);
+      await q.exec("COMMIT");
+      return { archived: true, written };
+    } catch (e) {
+      await q.exec("ROLLBACK").catch(() => {});
+      throw e;
+    }
+  }),
+);
+
+// Объединение: все записи счёта переходят в другой счёт. Корректировки с одной и той
+// же датой складываются (например, «Наличка» ушла, «Наличные» пришли — взаимно гасятся).
+router.post(
+  "/accounts/:id/merge",
+  authenticate,
+  handle(async (req) => {
+    const { username } = req.user;
+    const src = await getAccount(username, accountId(req.params.id));
+    const dst = await getAccount(username, accountId(req.body.into));
+    if (src.id === dst.id) throw bad("Нельзя объединить счёт сам с собой");
+    await q.exec("BEGIN");
+    try {
+      for (const [t, c] of [
+        ["operations", "accountId"],
+        ["transfers", "accountId"],
+        ["transfers", "accountToId"],
+        ["debts", "accountId"],
+        ["debt_payments", "accountId"],
+        ["account_adjustments", "accountId"],
+      ]) {
+        await q.run(`UPDATE ${t} SET ${c} = ? WHERE ${c} = ? AND user = ?`, [dst.id, src.id, username]);
+      }
+      // переводы между этими двумя счетами стали переводами внутри одного — убираем,
+      // комиссию сохраняем как расход
+      const inner = await q.all("SELECT * FROM transfers WHERE accountId = ? AND accountToId = ? AND user = ?", [dst.id, dst.id, username]);
+      for (const t of inner) {
+        if (t.fee > 0) {
+          await q.run(
+            "INSERT INTO account_adjustments (accountId, amount, date, kind, comment, user) VALUES (?, ?, ?, 'manual', ?, ?)",
+            [dst.id, -t.fee, t.date, "Комиссия перевода (счета объединены)", username],
+          );
+        }
+        await q.run("DELETE FROM transfers WHERE id = ?", [t.id]);
+      }
+      // одинаковые даты корректировок — в одну запись
+      const groups = await q.all(
+        `SELECT date, SUM(amount) AS total, MIN(id) AS keep, COUNT(*) AS n FROM account_adjustments
+         WHERE accountId = ? AND kind IN ('migration', 'initial') GROUP BY date HAVING n > 1`,
+        [dst.id],
+      );
+      for (const g of groups) {
+        await q.run(
+          "DELETE FROM account_adjustments WHERE accountId = ? AND date = ? AND kind IN ('migration', 'initial') AND id <> ?",
+          [dst.id, g.date, g.keep],
+        );
+        if (Math.abs(g.total) < 0.005) await q.run("DELETE FROM account_adjustments WHERE id = ?", [g.keep]);
+        else await q.run("UPDATE account_adjustments SET amount = ? WHERE id = ?", [r2(g.total), g.keep]);
+      }
+      const since = [src.month, dst.month].sort((x, y) => Number(x.slice(2) + x.slice(0, 2)) - Number(y.slice(2) + y.slice(0, 2)))[0];
+      await q.run("UPDATE accounts SET month = ?, isDefault = MAX(isDefault, ?), isArchived = CASE WHEN ? = 0 THEN 0 ELSE isArchived END WHERE id = ?", [
+        since,
+        src.isDefault,
+        src.isArchived,
+        dst.id,
+      ]);
+      await q.run("DELETE FROM accounts WHERE id = ?", [src.id]);
+      await q.exec("COMMIT");
+      return { id: dst.id };
+    } catch (e) {
+      await q.exec("ROLLBACK").catch(() => {});
+      throw e;
+    }
+  }),
+);
+
+router.delete(
+  "/adjustments/:id",
+  authenticate,
+  handle(async (req) => {
+    const r = await q.run("DELETE FROM account_adjustments WHERE id = ? AND user = ?", [
+      accountId(req.params.id),
       req.user.username,
     ]);
-    return { message: "Счет удален" };
+    if (!r.changes) throw new HttpError(404, "Корректировка не найдена");
+    return { ok: true };
   }),
 );
 
@@ -1355,14 +1522,10 @@ router.delete(
 
 // ---------- Перенос месяца ----------
 
-// Что будет перенесено из месяца month (MMYYYY) в следующий
+// Какие категории плана можно перенести из месяца month (MMYYYY) в следующий.
+// Счета переносить не нужно: они общие для всех месяцев.
 async function rolloverPlan(username, month) {
-  const { from, to, next } = monthRange(month);
-  const accounts = await accountsWithBalance(username, [month], from, to);
-  const targetAccounts = await q.all(
-    "SELECT * FROM accounts WHERE month = ? AND isDeleted = 0 AND user = ?",
-    [next, username],
-  );
+  const { next } = monthRange(month);
   // все категории месяца (расходы и доходы); постоянные предлагаются отмеченными
   const plans = await q.all(
     `SELECT l.*, COALESCE(c.name, l.name) AS name, COALESCE(c.recurring, 0) AS recurring
@@ -1379,18 +1542,6 @@ async function rolloverPlan(username, month) {
   return {
     month,
     next,
-    accounts: accounts.map((a) => {
-      const target = targetAccounts.find((t) => key(t.name) === key(a.name));
-      return {
-        id: a.id,
-        name: a.name,
-        closing: Math.round((a.opening + a.balanceDiff) * 100) / 100,
-        color: a.color ?? null,
-        isDefault: a.isDefault ? 1 : 0,
-        targetId: target?.id ?? null,
-        targetOpening: target?.opening ?? null,
-      };
-    }),
     plans: plans.map((p) => ({
       id: p.id,
       categoryId: p.categoryId,
@@ -1417,34 +1568,17 @@ router.post(
   handle(async (req) => {
     const { username } = req.user;
     const month = parseMonth(req.body.month);
-    // accountIds / planIds — что именно переносить (по умолчанию всё)
+    // planIds — какие категории переносить
     const pick = (ids) => (item) => !Array.isArray(ids) || ids.includes(item.id);
     const plan = await rolloverPlan(username, month);
-    const accounts = plan.accounts.filter(pick(req.body.accountIds));
     // по умолчанию переносим только постоянные категории
     const plans = plan.plans.filter(
       Array.isArray(req.body.planIds) ? pick(req.body.planIds) : (p) => p.recurring,
     );
-    const result = { createdAccounts: 0, updatedAccounts: 0, createdPlans: 0 };
+    const result = { createdPlans: 0 };
 
     await q.exec("BEGIN");
     try {
-      for (const a of accounts) {
-        if (a.targetId) {
-          await q.run("UPDATE accounts SET opening = ? WHERE id = ? AND user = ?", [
-            a.closing,
-            a.targetId,
-            username,
-          ]);
-          result.updatedAccounts++;
-        } else {
-          await q.run(
-            "INSERT INTO accounts (name, opening, month, color, isDefault, isDeleted, user) VALUES (?, ?, ?, ?, ?, 0, ?)",
-            [a.name, a.closing, plan.next, a.color, a.isDefault, username],
-          );
-          result.createdAccounts++;
-        }
-      }
       for (const p of plans) {
         if (p.exists) continue;
         await q.run(

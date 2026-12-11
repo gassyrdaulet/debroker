@@ -4,14 +4,6 @@
       <h3>Счета</h3>
       <div class="sec-actions">
         <button
-          v-if="accounts.length"
-          class="ghost-btn"
-          title="Перенести остатки в следующий месяц"
-          @click="emit('rollover')"
-        >
-          <Ic name="forward" :size="18" />
-        </button>
-        <button
           class="ghost-btn"
           title="Вид"
           @click="viewMode = viewMode === 'list' ? 'scroll' : 'list'"
@@ -45,7 +37,7 @@
           >
             <span class="dot" :style="{ background: accountTheme(acc)[0] }"></span>
             <div class="acc-row-main">
-              <div class="acc-row-name">{{ acc.name }}</div>
+              <div class="acc-row-name">{{ acc.name }}<span v-if="acc.isArchived" class="arch">архив</span></div>
               <div class="acc-row-sub">на начало месяца {{ fmtMoney(acc.opening) }}</div>
             </div>
             <div class="num acc-row-bal">{{ fmtMoney(acc.opening + acc.balanceDiff) }}</div>
@@ -63,7 +55,7 @@
         @click="setModalOpen(acc)"
       >
         <div class="bc-top">
-          <span class="bc-name">{{ acc.name }}</span>
+          <span class="bc-name">{{ acc.name }}<span v-if="acc.isArchived" class="arch">архив</span></span>
           <svg
             class="bc-nfc"
             viewBox="0 0 24 24"
@@ -88,8 +80,8 @@
             <div class="bc-balance num">{{ fmtMoney(acc.opening + acc.balanceDiff) }}</div>
           </div>
           <div class="bc-exp">
-            <div class="bc-label">Месяц</div>
-            <div class="num">{{ cardMonth(acc.month) }}</div>
+            <div class="bc-label">За период</div>
+            <div class="num">{{ fmtDelta(acc.balanceDiff) }}</div>
           </div>
         </div>
       </button>
@@ -104,9 +96,14 @@
 
 <script setup>
 import { ref, computed, watch } from "vue";
-import { accountTheme, cardMonth, fmtMoney } from "../utils";
+import { accountTheme, fmtMoney } from "../utils";
 
-const emit = defineEmits(["setModalOpen", "rollover"]);
+const emit = defineEmits(["setModalOpen"]);
+
+const fmtDelta = (n) => {
+  if (Math.abs(n) < 0.005) return "0 ₸";
+  return (n > 0 ? "+" : "−") + fmtMoney(Math.abs(n));
+};
 
 const props = defineProps({
   accounts: {
@@ -156,6 +153,16 @@ const sortedAccounts = computed(() => {
 </script>
 
 <style scoped>
+.arch {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(127, 127, 127, 0.22);
+  font-size: 11px;
+  font-weight: 700;
+  vertical-align: 2px;
+}
 .cards {
   display: flex;
   gap: 14px;

@@ -297,6 +297,135 @@ const migrations = [
       await q.run("ALTER TABLE accounts ADD COLUMN isDefault INTEGER NOT NULL DEFAULT 0");
     }
   },
+
+  // v5: счета больше не копируются по месяцам. Один счёт на всё время, остаток
+  // считается из операций, а ручные остатки — корректировки (account_adjustments).
+  // Каждый старый «остаток на начало месяца» превращается в корректировку на 1-е
+  // число, поэтому остатки всех прошлых месяцев не меняются.
+  async () => {
+    await q.exec(`
+      CREATE TABLE IF NOT EXISTS account_adjustments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        accountId INTEGER NOT NULL,
+        amount REAL NOT NULL,            -- на сколько изменился остаток (может быть < 0)
+        date TEXT NOT NULL,              -- 'YYYY-MM-DD HH:mm:ss'
+        kind TEXT NOT NULL DEFAULT 'manual',  -- manual | initial | migration | archive
+        comment TEXT,
+        user TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_adjustments_account ON account_adjustments(accountId, date);
+    `);
+    const cols = await q.all("PRAGMA table_info(accounts)");
+    if (!cols.some((c) => c.name === "isArchived")) {
+      await q.run("ALTER TABLE accounts ADD COLUMN isArchived INTEGER NOT NULL DEFAULT 0");
+    }
+
+    const norm = (s) =>
+      String(s || "")
+        .toLowerCase()
+        .replace(/[«»“”„"']/g, '"')
+        .replace(/\s+/g, " ")
+        .trim();
+    const mKey = (mm) => Number(mm.slice(2)) * 12 + Number(mm.slice(0, 2)) - 1; // MMYYYY → номер месяца
+    const mStart = (k) => `${Math.floor(k / 12)}-${String((k % 12) + 1).padStart(2, "0")}-01`;
+    const dKey = (date) => Number(date.slice(0, 4)) * 12 + Number(date.slice(5, 7)) - 1;
+    const round = (n) => Math.round(n * 100) / 100;
+    const MONTHS = ["январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь"];
+    const monthName = (k) => `${MONTHS[k % 12]} ${Math.floor(k / 12)}`;
+
+    // все движения денег по строкам счетов: [accountRowId, date, delta]
+    const moves = await q.all(`
+      SELECT accountId AS acc, date, CASE WHEN type = 'expense' THEN -amount ELSE amount END AS delta FROM operations WHERE accountId IS NOT NULL
+      UNION ALL SELECT accountId, date, -(amount + COALESCE(fee, 0)) FROM transfers WHERE accountId IS NOT NULL
+      UNION ALL SELECT accountToId, date, amount FROM transfers WHERE accountToId IS NOT NULL
+      UNION ALL SELECT accountId, date, CASE WHEN direction = 'lent' THEN -amount ELSE amount END FROM debts WHERE accountId IS NOT NULL
+      UNION ALL SELECT p.accountId, p.date, CASE WHEN d.direction = 'lent' THEN p.amount ELSE -p.amount END
+        FROM debt_payments p JOIN debts d ON d.id = p.debtId WHERE p.accountId IS NOT NULL AND p.forgiven = 0
+    `);
+
+    const rows = await q.all("SELECT * FROM accounts");
+    const users = [...new Set(rows.map((r) => r.user))];
+    for (const user of users) {
+      const live = rows.filter((r) => r.user === user && !r.isDeleted);
+      const dead = rows.filter((r) => r.user === user && r.isDeleted);
+      // месяцы, в которых у пользователя были счета
+      const userMonths = [...new Set(live.map((r) => mKey(r.month)))].sort((a, b) => a - b);
+      const lastMonth = userMonths[userMonths.length - 1];
+
+      // группы: одинаковое название (без регистра/пробелов/вида кавычек) — один счёт
+      const groups = new Map();
+      for (const r of live) {
+        const k = norm(r.name);
+        if (!groups.has(k)) groups.set(k, []);
+        groups.get(k).push(r);
+      }
+      // удалённые строки без ссылок просто исчезнут; со ссылками — станут архивными счетами
+      for (const r of dead) {
+        const k = "deleted|" + r.id;
+        groups.set(k, [r]);
+      }
+
+      for (const list of groups.values()) {
+        list.sort((a, b) => mKey(a.month) - mKey(b.month) || a.id - b.id);
+        const latest = list[list.length - 1];
+        const ids = new Set(list.map((r) => r.id));
+        const byMonth = new Map(list.filter((r) => !r.isDeleted).map((r) => [mKey(r.month), r]));
+        const gMoves = moves.filter((m) => ids.has(m.acc));
+        if (latest.isDeleted && gMoves.length === 0) continue; // удалённый пустой — удалим ниже
+
+        // движения по номерам месяцев
+        const perMonth = new Map();
+        for (const m of gMoves) perMonth.set(dKey(m.date), (perMonth.get(dKey(m.date)) || 0) + m.delta);
+        const keys = [...userMonths, ...perMonth.keys()];
+        const first = Math.min(...keys);
+        const last = Math.max(...keys);
+
+        let balance = 0;
+        let seen = false;
+        for (let k = first; k <= last; k++) {
+          const isUserMonth = userMonths.includes(k);
+          const row = byMonth.get(k);
+          let target = null;
+          if (row) target = row.opening;
+          else if (isUserMonth && seen) target = 0; // счёта в этом месяце не было — старые итоги его не считали
+          if (target !== null) {
+            const adj = round(target - balance);
+            if (Math.abs(adj) >= 0.005) {
+              await q.run(
+                "INSERT INTO account_adjustments (accountId, amount, date, kind, comment, user) VALUES (?, ?, ?, 'migration', ?, ?)",
+                [latest.id, adj, `${mStart(k)} 00:00:00`, `Остаток на начало: ${monthName(k)}`, user],
+              );
+            }
+            balance = target;
+          }
+          if (row) seen = true;
+          balance = round(balance + (perMonth.get(k) || 0));
+        }
+
+        // все ссылки — на один счёт
+        for (const r of list) {
+          if (r.id === latest.id) continue;
+          await q.run("UPDATE operations SET accountId = ? WHERE accountId = ?", [latest.id, r.id]);
+          await q.run("UPDATE transfers SET accountId = ? WHERE accountId = ?", [latest.id, r.id]);
+          await q.run("UPDATE transfers SET accountToId = ? WHERE accountToId = ?", [latest.id, r.id]);
+          await q.run("UPDATE debts SET accountId = ? WHERE accountId = ?", [latest.id, r.id]);
+          await q.run("UPDATE debt_payments SET accountId = ? WHERE accountId = ?", [latest.id, r.id]);
+          await q.run("DELETE FROM accounts WHERE id = ?", [r.id]);
+        }
+        const firstRow = list[0];
+        const archived = latest.isDeleted || mKey(latest.month) !== lastMonth ? 1 : 0;
+        await q.run(
+          "UPDATE accounts SET opening = 0, month = ?, isDeleted = 0, isArchived = ?, isDefault = ? WHERE id = ?",
+          [firstRow.month, archived, archived ? 0 : latest.isDefault ? 1 : 0, latest.id],
+        );
+      }
+      // удалённые строки без операций
+      await q.run(
+        `DELETE FROM accounts WHERE user = ? AND isDeleted = 1`,
+        [user],
+      );
+    }
+  },
 ];
 
 export const ready = (async () => {

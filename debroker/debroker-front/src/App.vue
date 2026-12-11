@@ -25,11 +25,11 @@
               <template v-if="currentPage === 'home'">
                 <StatsPanel :totals="totals" />
 
-                <!-- Новый месяц без счетов: предложить перенос -->
-                <div v-if="loaded && accounts.length === 0" class="start-month">
+                <!-- Новый месяц без плана: предложить перенос категорий -->
+                <div v-if="loaded && limits.length === 0" class="start-month">
                   <div>
-                    <b>Счетов в этом месяце нет</b>
-                    <span>Перенесите остатки и постоянные категории из {{ prevMonthLabel }}</span>
+                    <b>Плана на этот месяц ещё нет</b>
+                    <span>Перенесите категории и источники дохода из {{ prevMonthLabel }}</span>
                   </div>
                   <button class="btn-dark" @click="openRollover(prevMonth)">
                     Перенести
@@ -46,7 +46,6 @@
                       account = v;
                     }
                   "
-                  @rollover="openRollover(currentMonth)"
                 />
 
                 <div class="gap"></div>
@@ -63,6 +62,7 @@
                     }
                   "
                   @add="openAddToMonth"
+                  @rollover="openRollover(currentMonth)"
                 />
               </template>
 
@@ -132,7 +132,7 @@
           <AccountsModal
             v-model:show="accountsModal"
             :account="account"
-            :month="currentMonth"
+            :period-end="endDate"
             @updateAll="updateAll"
           />
           <LimitsModal
