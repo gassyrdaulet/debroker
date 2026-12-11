@@ -189,6 +189,106 @@ const migrations = [
       await q.run("ALTER TABLE debt_payments ADD COLUMN forgiven INTEGER NOT NULL DEFAULT 0");
     }
   },
+  // v3: справочники категорий (расходы и источники дохода) и людей,
+  // планы доходов, комиссия у переводов
+  async () => {
+    await q.exec(`
+      CREATE TABLE IF NOT EXISTS categories (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL CHECK(kind IN ('expense', 'income')),
+        name TEXT NOT NULL,
+        recurring INTEGER NOT NULL DEFAULT 0,  -- предлагать в каждом новом месяце
+        isArchived INTEGER NOT NULL DEFAULT 0,
+        user TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_categories_user ON categories(user, kind);
+      CREATE TABLE IF NOT EXISTS people (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        comment TEXT,
+        isArchived INTEGER NOT NULL DEFAULT 0,
+        user TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_people_user ON people(user);
+    `);
+    const addCol = async (table, col, def) => {
+      const cols = await q.all(`PRAGMA table_info(${table})`);
+      if (!cols.some((c) => c.name === col)) await q.run(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`);
+    };
+    await addCol("limits", "categoryId", "INTEGER");
+    await addCol("limits", "kind", "TEXT NOT NULL DEFAULT 'expense'");
+    await addCol("operations", "categoryId", "INTEGER");
+    await addCol("debts", "personId", "INTEGER");
+    await addCol("transfers", "fee", "REAL NOT NULL DEFAULT 0");
+    await addCol("accounts", "color", "TEXT"); // ключ цвета карточки, NULL — по названию
+    await q.exec(`
+      CREATE INDEX IF NOT EXISTS idx_limits_categoryId ON limits(categoryId);
+      CREATE INDEX IF NOT EXISTS idx_operations_categoryId ON operations(categoryId);
+      CREATE INDEX IF NOT EXISTS idx_debts_personId ON debts(personId);
+    `);
+
+    // Одинаковые названия (без учёта регистра, пробелов и вида кавычек) — одна запись справочника
+    const norm = (s) =>
+      String(s || "")
+        .toLowerCase()
+        .replace(/[«»“”„"']/g, '"')
+        .replace(/\s+/g, " ")
+        .trim();
+    // groups: Map(user|key → { name, ids[], ...extra }) — имя берём у самой свежей записи
+    async function register(rows, makeInsert, link) {
+      const groups = new Map();
+      for (const r of rows) {
+        if (!norm(r.name)) continue;
+        const k = r.user + "|" + norm(r.name);
+        const g = groups.get(k) || { user: r.user, name: r.name, ids: [], rows: [] };
+        g.name = r.name.trim();
+        g.ids.push(r.id);
+        g.rows.push(r);
+        groups.set(k, g);
+      }
+      for (const g of groups.values()) {
+        const id = (await makeInsert(g)).lastID;
+        for (const rid of g.ids) await link(id, rid);
+      }
+    }
+
+    // Категории расходов — из планов (limits), включая удалённые: на них ссылаются расходы
+    const limits = await q.all(
+      "SELECT id, name, user, recurring, isDeleted FROM limits WHERE categoryId IS NULL ORDER BY CAST(substr(month, 3) AS INTEGER), CAST(substr(month, 1, 2) AS INTEGER), id",
+    );
+    await register(
+      limits,
+      (g) =>
+        q.run("INSERT INTO categories (kind, name, recurring, isArchived, user) VALUES ('expense', ?, ?, ?, ?)", [
+          g.name,
+          g.rows.some((r) => r.recurring && !r.isDeleted) ? 1 : 0,
+          g.rows.every((r) => r.isDeleted) ? 1 : 0,
+          g.user,
+        ]),
+      (cid, lid) => q.run("UPDATE limits SET categoryId = ? WHERE id = ?", [cid, lid]),
+    );
+
+    // Источники дохода — из доходов
+    const incomes = await q.all(
+      "SELECT id, category AS name, user FROM operations WHERE type = 'income' AND categoryId IS NULL ORDER BY date, id",
+    );
+    await register(
+      incomes,
+      (g) =>
+        q.run("INSERT INTO categories (kind, name, user) VALUES ('income', ?, ?)", [g.name, g.user]),
+      (cid, oid) => q.run("UPDATE operations SET categoryId = ? WHERE id = ?", [cid, oid]),
+    );
+
+    // Люди — из долгов
+    const debts = await q.all(
+      "SELECT id, debtFrom AS name, user FROM debts WHERE personId IS NULL ORDER BY date, id",
+    );
+    await register(
+      debts,
+      (g) => q.run("INSERT INTO people (name, user) VALUES (?, ?)", [g.name, g.user]),
+      (pid, did) => q.run("UPDATE debts SET personId = ? WHERE id = ?", [pid, did]),
+    );
+  },
 ];
 
 export const ready = (async () => {

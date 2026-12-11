@@ -21,15 +21,31 @@
           Баланс растёт, доходы — нет.
         </div>
 
-        <label v-if="type === 'expense'" class="fld">
+        <div v-if="type === 'expense'" class="fld">
           <span>Категория</span>
-          <n-select v-model:value="limitId" :options="limitValues" placeholder="Выберите категорию" filterable />
-        </label>
+          <PickList
+            v-model="limitId"
+            :items="limitValues"
+            allow-create
+            create-label="Новая"
+            create-placeholder="Название категории"
+            empty-text="В этом месяце нет категорий"
+            @create="createExpenseCategory"
+          />
+        </div>
 
-        <label v-if="type === 'income'" class="fld">
-          <span>Категория дохода</span>
-          <n-input v-model:value="category" placeholder="Зарплата, фриланс…" />
-        </label>
+        <div v-if="type === 'income'" class="fld">
+          <span>Источник дохода</span>
+          <PickList
+            v-model="incomeSourceId"
+            :items="sourceValues"
+            allow-create
+            create-label="Новый"
+            create-placeholder="Зарплата, фриланс…"
+            empty-text="Справочник пуст — добавьте источник"
+            @create="createSource"
+          />
+        </div>
 
         <label v-if="type === 'inflow'" class="fld">
           <span>Источник</span>
@@ -56,10 +72,18 @@
               </button>
             </div>
           </div>
-          <label class="fld">
+          <div class="fld">
             <span>{{ direction === "lent" ? "Кому" : "У кого" }}</span>
-            <n-input v-model:value="debtFrom" placeholder="Имя" />
-          </label>
+            <PickList
+              v-model="personId"
+              :items="peopleValues"
+              allow-create
+              create-label="Новый человек"
+              create-placeholder="Имя"
+              empty-text="Справочник людей пуст"
+              @create="createPersonInline"
+            />
+          </div>
         </template>
 
         <div class="fld-row" :class="{ two: type === 'transfer' }">
@@ -76,19 +100,30 @@
           На счёте: <b class="num">{{ fmtMoney(selectedAccountBalance) }}</b>
         </div>
 
-        <label class="fld">
-          <span>Сумма</span>
-          <n-input-number
-            v-model:value="amount"
-            placeholder="0"
-            :show-button="false"
-            :min="0"
-            style="width: 100%"
-            class="amount-input"
-          >
-            <template #suffix>₸</template>
-          </n-input-number>
-        </label>
+        <div class="fld-row" :class="{ 'amt-fee': type === 'transfer' }">
+          <label class="fld">
+            <span>Сумма</span>
+            <n-input-number
+              v-model:value="amount"
+              placeholder="0"
+              :show-button="false"
+              :min="0"
+              style="width: 100%"
+              class="amount-input"
+            >
+              <template #suffix>₸</template>
+            </n-input-number>
+          </label>
+          <label v-if="type === 'transfer'" class="fld">
+            <span>Комиссия <i class="opt">если есть</i></span>
+            <n-input-number v-model:value="fee" placeholder="0" :show-button="false" :min="0" style="width: 100%">
+              <template #suffix>₸</template>
+            </n-input-number>
+          </label>
+        </div>
+        <div v-if="type === 'transfer' && fee > 0" class="acc-bal">
+          Со счёта спишется <b class="num">{{ fmtMoney((amount || 0) + fee) }}</b> — комиссия пойдёт в расходы
+        </div>
 
         <div class="fld">
           <span>Дата</span>
@@ -141,33 +176,42 @@
 
           <template v-if="debt.remaining > 0">
             <div v-if="!payOpen" class="repay-cta">
-              <n-button secondary @click="openPay">
+              <n-button secondary @click="openPay('pay')">
                 <template #icon><Ic name="check" :size="18" /></template>
                 {{ debt.direction === "lent" ? "Мне вернули" : "Я вернул" }}
               </n-button>
-              <n-button secondary :loading="forgiving" @click="forgive">
+              <n-button secondary @click="openPay('forgive')">
                 <template #icon><Ic name="handshake" :size="18" /></template>
                 {{ debt.direction === "lent" ? "Простить" : "Мне простили" }}
               </n-button>
             </div>
             <div v-else class="pay-form">
-              <div class="fld-row two">
-                <label class="fld">
-                  <span>Сумма</span>
-                  <n-input-number v-model:value="payAmount" :show-button="false" :min="0" :max="debt.remaining">
-                    <template #suffix>₸</template>
-                  </n-input-number>
-                </label>
-                <label class="fld">
-                  <span>{{ debt.direction === "lent" ? "На счёт" : "Со счёта" }}</span>
-                  <n-select v-model:value="payAccount" :options="currentAccountOptions" />
-                </label>
+              <div class="pay-form-title">
+                <b>{{ payMode === "forgive" ? (debt.direction === "lent" ? "Простить долг" : "Мне простили") : debt.direction === "lent" ? "Возврат" : "Погашение" }}</b>
+                <small v-if="payMode === 'forgive'">можно простить часть — деньги на счетах не изменятся</small>
               </div>
-              <DateTimeField v-model="payDate" />
+              <label class="fld">
+                <span>Сумма</span>
+                <n-input-number v-model:value="payAmount" :show-button="false" :min="0" :max="debt.remaining">
+                  <template #suffix>₸</template>
+                </n-input-number>
+                <div class="quick">
+                  <button type="button" @click="payAmount = debt.remaining">Весь остаток</button>
+                  <button type="button" @click="payAmount = Math.round(debt.remaining / 2)">Половина</button>
+                </div>
+              </label>
+              <label v-if="payMode === 'pay'" class="fld">
+                <span>{{ debt.direction === "lent" ? "На счёт" : "Со счёта" }}</span>
+                <n-select v-model:value="payAccount" :options="currentAccountOptions" />
+              </label>
+              <div class="fld">
+                <span>Дата</span>
+                <DateTimeField v-model="payDate" />
+              </div>
               <div class="modal-actions">
                 <n-button @click="payOpen = false">Отмена</n-button>
-                <n-button type="primary" :loading="paying" @click="addPayment">
-                  Записать
+                <n-button type="primary" :loading="paying" @click="submitPay">
+                  {{ payMode === "forgive" ? "Простить" : "Записать" }}
                 </n-button>
               </div>
             </div>
@@ -202,6 +246,7 @@
 
 <script setup>
 import DateTimeField from "./DateTimeField.vue";
+import PickList from "./PickList.vue";
 import { ref, computed, watch } from "vue";
 import { useMessage } from "naive-ui";
 import {
@@ -217,6 +262,9 @@ import {
   createDebtPayment,
   deleteDebtPayment,
   forgiveDebt,
+  createLimit,
+  createCategory,
+  createPerson,
 } from "../api";
 import { msToLocalISO, fmtMoney, formatMonthYearShort } from "../utils";
 import { confirm } from "../confirm";
@@ -242,9 +290,12 @@ const props = defineProps({
     type: Array,
     default: () => [],
   },
+  categories: { type: Array, default: () => [] }, // справочник (нужны источники дохода)
+  people: { type: Array, default: () => [] },
+  month: String, // MMYYYY текущего периода
 });
 
-const emit = defineEmits(["update:show", "updateAll"]);
+const emit = defineEmits(["update:show", "updateAll", "registryChanged"]);
 
 const show = ref(props.show);
 
@@ -259,6 +310,9 @@ const amount = ref(0);
 const accountId = ref(null);
 const category = ref("");
 const debtFrom = ref("");
+const personId = ref(null);
+const incomeSourceId = ref(null);
+const fee = ref(null);
 const direction = ref("borrowed");
 const accountToId = ref(null);
 const limitId = ref(null);
@@ -321,9 +375,52 @@ const accountToValues = computed(() => {
 });
 const limitValues = computed(() => {
   const t = props.transaction;
-  const opts = props.limits.map(({ id, name }) => ({ label: name, value: id }));
-  return withExtra(opts, t?.limitId, t?.limitName);
+  const opts = props.limits
+    .filter((l) => (l.kind || "expense") === "expense")
+    .map((l) => ({
+      label: l.name,
+      value: l.id,
+      sub: l.amount > 1 ? (l.amount - l.totalSpent >= 0 ? "ост. " + fmtWhole(l.amount - l.totalSpent) : "перерасход") : null,
+    }));
+  return withExtra(opts, t?.limitId, t?.limitName && `${t.limitName} · ${shortMonth(t.limitMonth)}`);
 });
+const fmtWhole = (n) => Math.round(n).toLocaleString("ru-RU") + " ₸";
+
+const sourceValues = computed(() => {
+  const opts = props.categories
+    .filter((c) => c.kind === "income" && (!c.isArchived || c.id === incomeSourceId.value))
+    .map((c) => ({ label: c.name, value: c.id }));
+  const t = props.transaction;
+  return withExtra(opts, t?.categoryId, t?.category);
+});
+const peopleValues = computed(() => {
+  const opts = props.people
+    .filter((p) => !p.isArchived || p.id === personId.value)
+    .map((p) => ({
+      label: p.name,
+      value: p.id,
+      sub: p.owed > 0 ? "должен мне " + fmtWhole(p.owed) : p.owe > 0 ? "я должен " + fmtWhole(p.owe) : null,
+    }));
+  const t = props.transaction;
+  return withExtra(opts, t?.personId, t?.debtFrom);
+});
+
+// ---------- Создание записей справочника прямо из формы ----------
+async function createExpenseCategory(name) {
+  const r = await createLimit({ kind: "expense", name, amount: 0, month: props.month });
+  emit("updateAll");
+  limitId.value = r.id;
+}
+async function createSource(name) {
+  const c = await createCategory({ kind: "income", name });
+  emit("registryChanged");
+  incomeSourceId.value = c.id;
+}
+async function createPersonInline(name) {
+  const p = await createPerson({ name });
+  emit("registryChanged");
+  personId.value = p.id;
+}
 
 const selectedAccountBalance = computed(() => {
   const acc = props.accounts.find((a) => a.id === accountId.value);
@@ -338,6 +435,9 @@ const clearForm = () => {
   accountId.value = null;
   category.value = "";
   debtFrom.value = "";
+  personId.value = null;
+  incomeSourceId.value = null;
+  fee.value = null;
   direction.value = "borrowed";
   accountToId.value = null;
   limitId.value = null;
@@ -357,6 +457,9 @@ watch(
       accountId.value = t.accountId;
       category.value = t.category || "";
       debtFrom.value = t.debtFrom || "";
+      personId.value = t.personId ?? null;
+      incomeSourceId.value = t.type === "income" ? t.categoryId ?? null : null;
+      fee.value = t.fee > 0 ? t.fee : null;
       direction.value = t.direction || "borrowed";
       accountToId.value = t.accountToId;
       limitId.value = t.limitId;
@@ -408,8 +511,11 @@ const payAccount = ref(null);
 const payDate = ref(Date.now());
 const paying = ref(false);
 
-function openPay() {
+const payMode = ref("pay");
+
+function openPay(mode) {
   const d = debt.value;
+  payMode.value = mode;
   payAmount.value = d.remaining;
   // по умолчанию — счёт с тем же названием в текущем месяце
   const same = props.accounts.find((a) => a.name === d.accountName);
@@ -437,25 +543,22 @@ async function addPayment() {
 }
 
 const wasForgiven = computed(() => !!debt.value?.payments?.some((p) => p.forgiven));
-const forgiving = ref(false);
 
+function submitPay() {
+  return payMode.value === "forgive" ? forgive() : addPayment();
+}
+
+// Прощение — полное или частичное: деньги на счетах не меняются
 async function forgive() {
-  const d = debt.value;
-  const lent = d.direction === "lent";
-  const ok = await confirm({
-    title: lent ? "Простить долг?" : "Вам простили долг?",
-    text: `Остаток ${fmtMoney(d.remaining)} (${d.debtFrom}) спишется, и долг закроется. Деньги на счетах не изменятся.`,
-    ok: lent ? "Простить" : "Да, закрыть",
-    tone: "neutral",
-    icon: "handshake",
-  });
-  if (!ok || forgiving.value) return;
-  forgiving.value = true;
+  if (paying.value) return;
+  if (!(payAmount.value > 0)) return message.warning("Укажите сумму");
+  paying.value = true;
   try {
-    await forgiveDebt(d.id, { date: msToLocalISO(Date.now()) });
+    await forgiveDebt(debt.value.id, { amount: payAmount.value, date: msToLocalISO(payDate.value) });
+    payOpen.value = false;
     emit("updateAll");
   } finally {
-    forgiving.value = false;
+    paying.value = false;
   }
 }
 
@@ -497,6 +600,10 @@ function close() {
   show.value = false;
 }
 
+// предупреждение без красной ошибки сервера
+class Warn extends Error {}
+const warn = (text) => new Warn(text);
+
 async function save() {
   if (saving.value) return;
   saving.value = true;
@@ -505,6 +612,9 @@ async function save() {
     if (!props.transaction) lastCreatedDate = date.value;
     emit("updateAll");
     close();
+  } catch (e) {
+    if (e instanceof Warn) message.warning(e.message);
+    else throw e;
   } finally {
     saving.value = false;
   }
@@ -519,17 +629,22 @@ function payload() {
   };
   switch (type.value) {
     case "debt":
-      return { ...base, debtFrom: debtFrom.value, direction: direction.value };
+      return { ...base, personId: personId.value, direction: direction.value };
     case "transfer":
-      return { ...base, accountToId: accountToId.value };
+      return { ...base, accountToId: accountToId.value, fee: fee.value ?? 0 };
     case "expense":
       return { ...base, type: "expense", limitId: limitId.value };
+    case "income":
+      return { ...base, type: "income", categoryId: incomeSourceId.value };
     default:
       return { ...base, type: type.value, category: category.value };
   }
 }
 
 async function doSave() {
+  if (type.value === "expense" && !limitId.value) throw warn("Выберите категорию");
+  if (type.value === "income" && !incomeSourceId.value) throw warn("Выберите источник дохода");
+  if (type.value === "debt" && !personId.value) throw warn("Выберите человека");
   const body = payload();
   const id = props.transaction?.id;
   if (type.value === "debt") return id ? editDebt(id, body) : createDebt(body);
@@ -739,9 +854,45 @@ async function remove() {
 .pay-form {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  margin-top: 12px;
-  padding-top: 12px;
+  gap: 16px;
+  margin-top: 14px;
+  padding-top: 14px;
   border-top: 1px dashed var(--line-strong);
+}
+.pay-form-title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.pay-form-title b {
+  font-size: 14px;
+}
+.pay-form-title small {
+  font-size: 12px;
+  color: var(--muted);
+}
+.pay-form :deep(.n-input-number),
+.pay-form :deep(.n-base-selection) {
+  background: #fff;
+}
+.quick {
+  display: flex;
+  gap: 6px;
+  margin-top: 2px;
+}
+.quick button {
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 99px;
+  background: #fff;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink);
+  cursor: pointer;
+}
+.fld-row.amt-fee {
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
 }
 </style>

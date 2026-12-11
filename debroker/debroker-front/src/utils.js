@@ -95,6 +95,28 @@ const CARD_FALLBACK = [
   ["#a24a1a", "#5b250b"],
 ];
 
+// Цвета, которые можно выбрать для карточки счёта
+export const CARD_COLORS = [
+  { key: "red", label: "Красный", c: ["#f45b4d", "#a8231b"] },
+  { key: "green", label: "Зелёный", c: ["#22a06b", "#0a5f3b"] },
+  { key: "blue", label: "Синий", c: ["#3566c9", "#1a357d"] },
+  { key: "sky", label: "Голубой", c: ["#2f8fcf", "#14507a"] },
+  { key: "teal", label: "Бирюзовый", c: ["#12807a", "#07463f"] },
+  { key: "purple", label: "Фиолетовый", c: ["#7a55c7", "#3b2470"] },
+  { key: "pink", label: "Розовый", c: ["#e0558f", "#8a1f4d"] },
+  { key: "orange", label: "Оранжевый", c: ["#f08a2c", "#a34a0b"] },
+  { key: "gold", label: "Золотой", c: ["#c9a24a", "#7a5a17"] },
+  { key: "brown", label: "Коричневый", c: ["#8c7b5a", "#52472f"] },
+  { key: "graphite", label: "Графит", c: ["#3b3e49", "#15161b"] },
+  { key: "silver", label: "Серебро", c: ["#a7adb8", "#5d636e"] },
+];
+
+// Цвет счёта: выбранный вручную, иначе — по названию
+export function accountTheme(acc = {}) {
+  const picked = CARD_COLORS.find((x) => x.key === acc.color);
+  return picked ? picked.c : cardTheme(acc.name);
+}
+
 export function cardTheme(name = "") {
   const hit = CARD_THEMES.find(([re]) => re.test(name));
   if (hit) return hit[1];

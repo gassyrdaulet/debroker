@@ -30,20 +30,21 @@
           </label>
         </div>
 
-        <!-- Планы -->
-        <div class="block">
+        <!-- Категории и источники месяца -->
+        <div v-for="g in groups" :key="g.kind" class="block">
           <div class="block-head">
-            <b><Ic name="repeat" :size="14" /> Постоянные категории</b>
-            <small>копируются с той же суммой</small>
+            <b>{{ g.title }}</b>
+            <small>копируются с тем же планом; <Ic name="repeat" :size="11" /> постоянные отмечены сами</small>
           </div>
-          <div v-if="!data.plans.length" class="none">
-            Нет постоянных категорий. Отметьте категорию как «Постоянная» в её настройках.
-          </div>
-          <label v-for="p in data.plans" :key="p.id" class="item" :class="{ disabled: p.exists }">
+          <div v-if="!g.items.length" class="none">{{ g.empty }}</div>
+          <label v-for="p in g.items" :key="p.id" class="item" :class="{ disabled: p.exists }">
             <n-checkbox v-model:checked="planSel[p.id]" :disabled="p.exists" />
             <div class="item-main">
-              <div class="item-name">{{ p.name }}</div>
-              <div class="item-sub">{{ p.exists ? "уже есть в следующем месяце" : "будет создана" }}</div>
+              <div class="item-name">
+                {{ p.name }}
+                <Ic v-if="p.recurring" name="repeat" :size="12" class="rec" />
+              </div>
+              <div class="item-sub">{{ p.exists ? "уже есть в следующем месяце" : "будет добавлена" }}</div>
             </div>
             <b class="num">{{ p.amount > 1 ? fmtMoney(p.amount) : "без плана" }}</b>
           </label>
@@ -111,13 +112,21 @@ watch(
       for (const k of Object.keys(planSel)) delete planSel[k];
       // по умолчанию: новые счета и те, у которых остаток не совпадает
       d.accounts.forEach((a) => (accSel[a.id] = !a.targetId || differs(a)));
-      d.plans.forEach((p) => (planSel[p.id] = !p.exists));
+      d.plans.forEach((p) => (planSel[p.id] = !p.exists && !!p.recurring));
       data.value = d;
     } finally {
       loading.value = false;
     }
   },
 );
+
+const groups = computed(() => {
+  const plans = data.value?.plans || [];
+  return [
+    { kind: "expense", title: "Категории расходов", empty: "В этом месяце нет категорий", items: plans.filter((p) => p.kind !== "income") },
+    { kind: "income", title: "Источники дохода", empty: "В этом месяце нет плана доходов", items: plans.filter((p) => p.kind === "income") },
+  ];
+});
 
 const selectedCount = computed(() => {
   if (!data.value) return 0;
@@ -230,6 +239,11 @@ async function apply() {
 }
 .item b {
   white-space: nowrap;
+}
+.rec {
+  margin-left: 3px;
+  vertical-align: -1px;
+  color: var(--muted);
 }
 .note {
   display: flex;

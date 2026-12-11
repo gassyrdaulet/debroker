@@ -76,7 +76,8 @@ export const getLimits = async (from, to) => {
 };
 
 export const createLimit = async (limit) => {
-  await api.post("/api/limits", limit);
+  const { data } = await api.post("/api/limits", limit);
+  return data;
 };
 
 export const editLimit = async (id, limit) => {
@@ -194,3 +195,22 @@ export const doRollover = async (payload) => {
   const { data } = await api.post("/api/rollover", payload);
   return data;
 };
+
+// ---------- Справочники ----------
+
+export const getCategories = async () => (await api.get("/api/categories")).data;
+export const getCategoryHistory = async (id) => (await api.get(`/api/categories/${id}/history`)).data;
+export const createCategory = async (body) => (await api.post("/api/categories", body)).data;
+export const editCategory = async (id, body) => (await api.put(`/api/categories/${id}`, body)).data;
+export const mergeCategory = async (id, intoId) =>
+  (await api.post(`/api/categories/${id}/merge`, { intoId })).data;
+
+export const addLimitsBulk = async (month, items) =>
+  (await api.post("/api/limits/bulk", { month, items })).data;
+
+export const getPeople = async () => (await api.get("/api/people")).data;
+export const getPersonDebts = async (id) => (await api.get(`/api/people/${id}/debts`)).data;
+export const createPerson = async (body) => (await api.post("/api/people", body)).data;
+export const editPerson = async (id, body) => (await api.put(`/api/people/${id}`, body)).data;
+export const mergePerson = async (id, intoId) =>
+  (await api.post(`/api/people/${id}/merge`, { intoId })).data;

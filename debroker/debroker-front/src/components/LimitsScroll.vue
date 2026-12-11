@@ -1,7 +1,7 @@
 <template>
   <section>
     <div class="sec-head">
-      <h3>Категории расходов</h3>
+      <h3>План месяца</h3>
       <div class="sec-actions">
         <button
           class="ghost-btn"
@@ -10,90 +10,137 @@
         >
           <Ic :name="viewMode === 'scroll' ? 'list' : 'grid'" :size="18" />
         </button>
-        <button class="ghost-btn dark" title="Добавить категорию" @click="setModalOpen(null)">
+        <button class="ghost-btn dark" :title="kind === 'income' ? 'Добавить источник' : 'Добавить категорию'" @click="emit('add', kind)">
           <Ic name="plus" :size="20" />
         </button>
       </div>
     </div>
 
-    <!-- Общий план: только категории с планом; перерасход одной категории не съедает общий -->
-    <div v-if="summary.amount > 0 || summary.freeSpent > 0" class="total panel">
-      <template v-if="summary.amount > 0">
+    <!-- Общий план: доходы, расходы и сколько остаётся свободным -->
+    <div v-if="hasAnything" class="total panel">
+      <div class="free" :class="{ neg: free.total < 0 }">
+        <div class="free-main">
+          <span>Свободно</span>
+          <b class="num">{{ fmtMoney(free.total) }}</b>
+        </div>
+        <div class="free-calc">
+          <div><span>На счетах сейчас</span><b class="num">{{ fmtMoney(free.balance) }}</b></div>
+          <div v-if="free.expected > 0"><span>+ ещё ожидается доходов</span><b class="num">{{ fmtMoney(free.expected) }}</b></div>
+          <div v-if="free.left > 0"><span>− ещё потратить по плану</span><b class="num">{{ fmtMoney(free.left) }}</b></div>
+        </div>
+      </div>
+
+      <div class="block">
         <div class="total-top">
-          <span class="total-title">Общий план</span>
+          <span class="total-title"><i class="kdot pos"></i>Доходы</span>
           <span class="num">
-            <b>{{ fmtMoney(summary.spent) }}</b>
-            <span class="muted"> из {{ fmtMoney(summary.amount) }}</span>
+            <b>{{ fmtMoney(inc.received) }}</b>
+            <span v-if="inc.amount > 0" class="muted"> из {{ fmtMoney(inc.amount) }}</span>
+          </span>
+        </div>
+        <div v-if="inc.amount > 0" class="bar">
+          <span :style="{ width: barWidth(inc.receivedPlanned, inc.amount), background: 'var(--pos)' }"></span>
+        </div>
+        <div v-if="inc.amount > 0" class="total-bottom">
+          <span>
+            Ожидается ещё
+            <b class="num">{{ fmtMoney(Math.max(0, inc.amount - inc.receivedPlanned)) }}</b>
+          </span>
+          <span v-if="inc.unplanned > 0" class="muted">+ {{ fmtMoney(inc.unplanned) }} вне плана</span>
+        </div>
+        <div v-else class="total-bottom muted">Плана доходов нет — добавьте источники во вкладке «Доходы»</div>
+      </div>
+
+      <div class="block">
+        <div class="total-top">
+          <span class="total-title"><i class="kdot neg"></i>Расходы по плану</span>
+          <span class="num">
+            <b>{{ fmtMoney(exp.spent) }}</b>
+            <span class="muted"> из {{ fmtMoney(exp.amount) }}</span>
           </span>
         </div>
         <div class="bar">
-          <span
-            :style="{
-              width: barWidth(summary.spent, summary.amount),
-              background: barColor(summary.spent, summary.amount),
-            }"
-          ></span>
+          <span :style="{ width: barWidth(exp.spent, exp.amount), background: barColor(exp.spent, exp.amount) }"></span>
         </div>
         <div class="total-bottom">
           <span>
             Осталось
-            <b class="num">{{ fmtMoney(summary.amount - summary.spent) }}</b>
+            <b class="num">{{ fmtMoney(exp.amount - exp.spent) }}</b>
           </span>
           <span class="muted">
-            {{ summary.count }} {{ plural(summary.count, "категория", "категории", "категорий") }} с планом
+            {{ exp.count }} {{ plural(exp.count, "категория", "категории", "категорий") }} с планом
           </span>
         </div>
-      </template>
 
-      <div v-if="summary.over > 0 || summary.freeSpent > 0" class="total-extra" :class="{ solo: summary.amount === 0 }">
-        <div v-if="summary.over > 0" class="extra-row neg">
-          <span class="extra-ic"><Ic name="arrowUp" :size="14" /></span>
-          <span class="extra-label">
-            Сверх плана
-            <small>{{ summary.overCount }} {{ plural(summary.overCount, "категория", "категории", "категорий") }}</small>
-          </span>
-          <b class="num">{{ fmtMoney(summary.over) }}</b>
-        </div>
-        <div v-if="summary.freeSpent > 0" class="extra-row">
-          <span class="extra-ic"><Ic name="list" :size="14" /></span>
-          <span class="extra-label">
-            Без плана
-            <small>{{ summary.freeCount }} {{ plural(summary.freeCount, "категория", "категории", "категорий") }}</small>
-          </span>
-          <b class="num">{{ fmtMoney(summary.freeSpent) }}</b>
-        </div>
-        <div class="extra-row total-all">
-          <span class="extra-label">Всего потрачено</span>
-          <b class="num">{{ fmtMoney(summary.spent + summary.over + summary.freeSpent) }}</b>
+        <div v-if="exp.over > 0 || exp.freeSpent > 0 || fees > 0" class="total-extra">
+          <div v-if="exp.over > 0" class="extra-row neg">
+            <span class="extra-ic"><Ic name="arrowUp" :size="14" /></span>
+            <span class="extra-label">
+              Сверх плана
+              <small>{{ exp.overCount }} {{ plural(exp.overCount, "категория", "категории", "категорий") }}</small>
+            </span>
+            <b class="num">{{ fmtMoney(exp.over) }}</b>
+          </div>
+          <div v-if="exp.freeSpent > 0" class="extra-row">
+            <span class="extra-ic"><Ic name="list" :size="14" /></span>
+            <span class="extra-label">
+              Без плана
+              <small>{{ exp.freeCount }} {{ plural(exp.freeCount, "категория", "категории", "категорий") }}</small>
+            </span>
+            <b class="num">{{ fmtMoney(exp.freeSpent) }}</b>
+          </div>
+          <div v-if="fees > 0" class="extra-row">
+            <span class="extra-ic"><Ic name="swap" :size="14" /></span>
+            <span class="extra-label">
+              Комиссии
+              <small>за переводы</small>
+            </span>
+            <b class="num">{{ fmtMoney(fees) }}</b>
+          </div>
+          <div class="extra-row total-all">
+            <span class="extra-label">Всего потрачено</span>
+            <b class="num">{{ fmtMoney(exp.spent + exp.over + exp.freeSpent + fees) }}</b>
+          </div>
         </div>
       </div>
     </div>
 
-    <div v-if="!limits || limits.length === 0" class="empty panel">Нет категорий</div>
+    <div class="seg">
+      <button type="button" :class="{ on: kind === 'expense' }" @click="kind = 'expense'">
+        Расходы <small>{{ expenseRows.length }}</small>
+      </button>
+      <button type="button" :class="{ on: kind === 'income' }" @click="kind = 'income'">
+        Доходы <small>{{ incomeRows.length }}</small>
+      </button>
+    </div>
 
+    <div v-if="!rows.length" class="empty panel">
+      <p>{{ kind === "income" ? "Источников дохода в этом месяце нет" : "Категорий в этом месяце нет" }}</p>
+      <button class="btn-dark" @click="emit('add', kind)">
+        {{ kind === "income" ? "Добавить источники" : "Добавить категории" }}
+      </button>
+    </div>
+
+    <!-- Сортировка — для обоих видов -->
+    <div v-if="rows.length" class="sort-row">
+      <n-select :options="sortFields" v-model:value="sortField" size="small" />
+      <button
+        class="ghost-btn"
+        :title="sortOrder === 'asc' ? 'По возрастанию' : 'По убыванию'"
+        @click="sortOrder = sortOrder === 'asc' ? 'desc' : 'asc'"
+      >
+        <Ic :name="sortOrder === 'asc' ? 'up' : 'down'" :size="18" />
+      </button>
+    </div>
+
+    <div v-if="!rows.length"></div>
     <div v-else-if="viewMode === 'list'" class="panel list-panel">
-      <div class="sort-row">
-        <n-select :options="sortFields" v-model:value="sortField" size="small" />
-        <button
-          class="ghost-btn"
-          @click="sortOrder = sortOrder === 'asc' ? 'desc' : 'asc'"
-        >
-          <Ic :name="sortOrder === 'asc' ? 'up' : 'down'" :size="18" />
-        </button>
-      </div>
-
       <div class="rows">
-        <div
-          v-for="p in sortedLimits"
-          :key="p.id"
-          class="plan-row"
-          @click="setModalOpen(p)"
-        >
+        <div v-for="p in sortedRows" :key="p.id" class="plan-row" @click="emit('edit', p)">
           <div class="plan-row-top">
             <div class="plan-row-name">
               {{ p.name }}
               <Ic v-if="p.recurring" name="repeat" :size="13" class="rec" />
-              <small>{{ formatMonthYear(p.month) }}</small>
             </div>
             <div class="num plan-row-amt">
               {{ fmtMoney(p.totalSpent) }}
@@ -102,16 +149,10 @@
           </div>
           <template v-if="tracked(p)">
             <div class="bar thin">
-              <span
-                :style="{
-                  width: barWidth(p.totalSpent, p.amount),
-                  background: barColor(p.totalSpent, p.amount),
-                }"
-              ></span>
+              <span :style="{ width: barWidth(p.totalSpent, p.amount), background: rowColor(p) }"></span>
             </div>
-            <div class="plan-row-left" :class="{ over: p.totalSpent > p.amount }">
-              {{ p.totalSpent > p.amount ? "Перерасход" : "Осталось" }}
-              {{ fmtMoney(Math.abs(p.amount - p.totalSpent)) }}
+            <div class="plan-row-left" :class="{ over: isOver(p), good: isIncome && p.totalSpent >= p.amount }">
+              {{ statusText(p) }}
             </div>
           </template>
         </div>
@@ -120,37 +161,29 @@
 
     <div v-else class="plans">
       <div
-        class="plan"
-        :class="{ 'is-over': tracked(p) && p.totalSpent > p.amount }"
-        v-for="p in limits"
+        v-for="p in sortedRows"
         :key="p.id"
-        @click="setModalOpen(p)"
+        class="plan"
+        :class="{ 'is-over': isOver(p), 'is-done': isIncome && tracked(p) && p.totalSpent >= p.amount }"
+        @click="emit('edit', p)"
       >
         <div class="plan-head">
-          <span class="plan-month">{{ formatMonthYear(p.month) }}</span>
-          <span v-if="p.recurring" class="tag" title="Постоянная категория">
+          <span class="plan-kind">{{ isIncome ? "Источник" : "Категория" }}</span>
+          <span v-if="p.recurring" class="tag" title="Постоянная — предлагается в каждом месяце">
             <Ic name="repeat" :size="12" />
           </span>
         </div>
         <div class="plan-name">{{ p.name }}</div>
 
-        <div class="plan-label">Потрачено</div>
+        <div class="plan-label">{{ isIncome ? "Получено" : "Потрачено" }}</div>
         <div class="plan-spent num">{{ fmtMoney(p.totalSpent) }}</div>
 
         <template v-if="tracked(p)">
           <div class="bar">
-            <span
-              :style="{
-                width: barWidth(p.totalSpent, p.amount),
-                background: barColor(p.totalSpent, p.amount),
-              }"
-            ></span>
+            <span :style="{ width: barWidth(p.totalSpent, p.amount), background: rowColor(p) }"></span>
           </div>
-          <div class="plan-foot">
-            <span class="num" :class="{ over: p.totalSpent > p.amount }">
-              {{ p.totalSpent > p.amount ? "Перерасход " : "Осталось " }}
-              <b>{{ fmtMoney(Math.abs(p.amount - p.totalSpent)) }}</b>
-            </span>
+          <div class="plan-foot" :class="{ over: isOver(p), good: isIncome && p.totalSpent >= p.amount }">
+            {{ statusText(p) }}
           </div>
           <div class="plan-of num">из {{ fmtMoney(p.amount) }}</div>
         </template>
@@ -162,29 +195,34 @@
 
 <script setup>
 import { ref, computed, watch } from "vue";
-import { formatMonthYear, monthYearToMs, fmtMoney } from "../utils";
+import { fmtMoney } from "../utils";
 
-const emit = defineEmits(["setModalOpen"]);
+const emit = defineEmits(["edit", "add"]);
 
 const props = defineProps({
-  limits: {
-    type: Array,
-    default: () => [],
-  },
+  limits: { type: Array, default: () => [] },
+  incomes: { type: Array, default: () => [] }, // операции дохода за период
+  fees: { type: Number, default: 0 },
+  accounts: { type: Array, default: () => [] },
 });
 
-function setModalOpen(limit) {
-  emit("setModalOpen", limit);
-}
+const kind = ref(localStorage.getItem("planKind") || "expense");
+watch(kind, (v) => localStorage.setItem("planKind", v));
+const isIncome = computed(() => kind.value === "income");
 
-// amount <= 1 — категория без плана, просто учёт трат: в общий план не входит
+const expenseRows = computed(() => props.limits.filter((l) => (l.kind || "expense") === "expense"));
+const incomeRows = computed(() => props.limits.filter((l) => l.kind === "income"));
+const rows = computed(() => (isIncome.value ? incomeRows.value : expenseRows.value));
+
+// amount <= 1 — без плана, просто учёт: в общий план не входит
 const tracked = (p) => p.amount > 1;
+const isOver = (p) => !isIncome.value && tracked(p) && p.totalSpent > p.amount;
 
-// Общий план: суммы только планов с суммой. Трата по каждому плану учитывается
-// не больше его суммы — перерасход в одном плане не «съедает» остальные.
-const summary = computed(() => {
+// Расходы: трата по категории учитывается не больше её плана —
+// перерасход одной категории не «съедает» остальные
+const exp = computed(() => {
   const s = { amount: 0, spent: 0, over: 0, count: 0, overCount: 0, freeSpent: 0, freeCount: 0 };
-  for (const p of props.limits) {
+  for (const p of expenseRows.value) {
     if (!tracked(p)) {
       if (p.totalSpent > 0) {
         s.freeSpent += p.totalSpent;
@@ -203,6 +241,50 @@ const summary = computed(() => {
   return s;
 });
 
+// Доходы: план и полученное; доход из источников без плана — отдельно
+const inc = computed(() => {
+  const s = { amount: 0, received: 0, receivedPlanned: 0, unplanned: 0, extra: 0 };
+  const planned = new Set();
+  for (const p of incomeRows.value) {
+    if (tracked(p)) {
+      planned.add(p.categoryId);
+      s.amount += p.amount;
+      s.receivedPlanned += Math.min(p.totalSpent, p.amount);
+      s.extra += Math.max(0, p.totalSpent - p.amount);
+    }
+  }
+  for (const o of props.incomes) {
+    if (o.type !== "income") continue;
+    s.received += o.amount;
+    if (!planned.has(o.categoryId)) s.unplanned += o.amount;
+  }
+  return s;
+});
+
+// Свободно: деньги на счетах + доходы, которые ещё придут по плану,
+// − то, что ещё предстоит потратить по плану (уже потраченное в балансе)
+const free = computed(() => {
+  const balance = props.accounts.reduce((s, a) => s + a.opening + a.balanceDiff, 0);
+  const expected = Math.max(0, inc.value.amount - inc.value.receivedPlanned);
+  const left = Math.max(0, exp.value.amount - exp.value.spent);
+  return { balance, expected, left, total: balance + expected - left };
+});
+
+const hasAnything = computed(
+  () => exp.value.amount > 0 || exp.value.freeSpent > 0 || inc.value.amount > 0 || inc.value.received > 0,
+);
+
+function statusText(p) {
+  if (isIncome.value) {
+    return p.totalSpent >= p.amount
+      ? `Получено полностью${p.totalSpent > p.amount ? " · +" + fmtMoney(p.totalSpent - p.amount) : ""}`
+      : `Ожидается ещё ${fmtMoney(p.amount - p.totalSpent)}`;
+  }
+  return p.totalSpent > p.amount
+    ? `Перерасход ${fmtMoney(p.totalSpent - p.amount)}`
+    : `Осталось ${fmtMoney(p.amount - p.totalSpent)}`;
+}
+
 function plural(n, one, few, many) {
   const m10 = n % 10;
   const m100 = n % 100;
@@ -220,43 +302,39 @@ function barColor(spent, amount) {
   if (r >= 0.85) return "var(--warn)";
   return "var(--pos)";
 }
+const rowColor = (p) => (isIncome.value ? "var(--pos)" : barColor(p.totalSpent, p.amount));
 
 const VIEW_MODE_KEY = "limitsViewMode";
 const viewMode = ref(localStorage.getItem(VIEW_MODE_KEY) || "scroll");
 watch(viewMode, (v) => localStorage.setItem(VIEW_MODE_KEY, v));
 
-const sortField = ref("month");
-const sortOrder = ref("desc");
+const sortField = ref(localStorage.getItem("planSortField") || "totalSpent");
+const sortOrder = ref(localStorage.getItem("planSortOrder") || "desc");
+watch(sortField, (v) => localStorage.setItem("planSortField", v));
+watch(sortOrder, (v) => localStorage.setItem("planSortOrder", v));
 
-const sortFields = [
-  { label: "Название", value: "name" },
+const sortFields = computed(() => [
+  { label: isIncome.value ? "Получено" : "Потрачено", value: "totalSpent" },
   { label: "План", value: "amount" },
-  { label: "Потрачено", value: "totalSpent" },
-  { label: "Остаток", value: "remaining" },
-  { label: "Месяц", value: "month" },
-];
+  { label: isIncome.value ? "Ожидается" : "Остаток", value: "remaining" },
+  { label: "Название", value: "name" },
+  { label: isIncome.value ? "% получено" : "% от плана", value: "ratio" },
+]);
 
-const sortedLimits = computed(() => {
-  const data = [...props.limits];
+// без плана — в конце при сортировке по проценту
+const ratio = (p) => (tracked(p) ? p.totalSpent / p.amount : -1);
 
+const sortedRows = computed(() => {
+  const data = [...rows.value];
   data.sort((a, b) => {
     let res = 0;
-
-    if (sortField.value === "name") {
-      res = a.name.localeCompare(b.name);
-    } else if (sortField.value === "amount") {
-      res = a.amount - b.amount;
-    } else if (sortField.value === "totalSpent") {
-      res = a.totalSpent - b.totalSpent;
-    } else if (sortField.value === "remaining") {
-      res = a.amount - a.totalSpent - (b.amount - b.totalSpent);
-    } else {
-      res = monthYearToMs(a.month) - monthYearToMs(b.month);
-    }
-
+    if (sortField.value === "name") res = a.name.localeCompare(b.name, "ru");
+    else if (sortField.value === "amount") res = a.amount - b.amount;
+    else if (sortField.value === "remaining") res = a.amount - a.totalSpent - (b.amount - b.totalSpent);
+    else if (sortField.value === "ratio") res = ratio(a) - ratio(b);
+    else res = a.totalSpent - b.totalSpent;
     return sortOrder.value === "asc" ? res : -res;
   });
-
   return data;
 });
 </script>
@@ -281,10 +359,67 @@ const sortedLimits = computed(() => {
 .over {
   color: var(--neg);
 }
+.good {
+  color: var(--pos);
+}
 
 /* Общий план */
 .total {
   margin-bottom: 12px;
+  padding: 0;
+  overflow: hidden;
+}
+.free {
+  padding: 16px;
+  background: var(--ink);
+  color: #fff;
+}
+.free.neg {
+  background: #5b1810;
+}
+.free-main {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+.free-main span {
+  font-size: 13px;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.75);
+}
+.free-main b {
+  font-size: 22px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+}
+.free-calc {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.14);
+}
+.free-calc div {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+  color: rgba(255, 255, 255, 0.65);
+}
+.free-calc b {
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.9);
+  white-space: nowrap;
+}
+.block {
+  padding: 14px 16px;
+  border-top: 1px solid var(--line-soft);
+}
+.block:nth-child(2) {
+  border-top: 0;
 }
 .total-top,
 .total-bottom {
@@ -295,30 +430,42 @@ const sortedLimits = computed(() => {
   font-size: 14px;
 }
 .total-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   font-weight: 700;
+  white-space: nowrap;
+}
+.kdot {
+  width: 8px;
+  height: 8px;
+  border-radius: 3px;
+}
+.kdot.pos {
+  background: var(--pos);
+}
+.kdot.neg {
+  background: var(--neg);
 }
 .total-top {
   margin-bottom: 10px;
 }
-.total-top b {
+.total-top .num {
+  text-align: right;
+}
+.total-top b,
+.total-bottom b {
   font-weight: 800;
 }
 .total-bottom {
   margin-top: 10px;
   font-size: 13px;
-}
-.total-bottom b {
-  font-weight: 800;
+  flex-wrap: wrap;
 }
 .total-extra {
   margin-top: 12px;
   padding-top: 4px;
   border-top: 1px solid var(--line-soft);
-}
-.total-extra.solo {
-  margin-top: 0;
-  padding-top: 0;
-  border-top: 0;
 }
 .extra-row {
   display: flex;
@@ -370,7 +517,39 @@ const sortedLimits = computed(() => {
   color: var(--muted);
 }
 
-/* Карточки категорий */
+/* Переключатель расходы/доходы */
+.seg {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 4px;
+  margin-bottom: 12px;
+  border-radius: 14px;
+  background: #dedcd4;
+}
+.seg button {
+  height: 38px;
+  border: 0;
+  border-radius: 11px;
+  background: transparent;
+  font: inherit;
+  font-weight: 700;
+  font-size: 14px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.seg button small {
+  margin-left: 4px;
+  font-size: 12px;
+  opacity: 0.7;
+}
+.seg button.on {
+  background: #fff;
+  color: var(--ink);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+}
+
+/* Карточки */
 .plans {
   display: flex;
   gap: 12px;
@@ -399,6 +578,9 @@ const sortedLimits = computed(() => {
   border-color: #eab0a8;
   box-shadow: inset 0 3px 0 var(--neg), var(--shadow);
 }
+.plan.is-done {
+  box-shadow: inset 0 3px 0 var(--pos), var(--shadow);
+}
 .plan:hover {
   transform: translateY(-2px);
   border-color: var(--ink);
@@ -409,7 +591,7 @@ const sortedLimits = computed(() => {
   align-items: center;
   min-height: 20px;
 }
-.plan-month {
+.plan-kind {
   font-size: 11px;
   font-weight: 700;
   color: var(--muted);
@@ -437,10 +619,8 @@ const sortedLimits = computed(() => {
 }
 .plan-foot {
   margin-top: 8px;
-  font-size: 13px;
-}
-.plan-foot b {
-  font-weight: 800;
+  font-size: 12.5px;
+  font-weight: 700;
 }
 .plan-of {
   font-size: 12px;
@@ -456,7 +636,7 @@ const sortedLimits = computed(() => {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-bottom: 6px;
+  margin-bottom: 10px;
 }
 .sort-row :deep(.n-select) {
   flex: 1;
@@ -486,12 +666,6 @@ const sortedLimits = computed(() => {
   vertical-align: -2px;
   color: var(--muted);
 }
-.plan-row-name small {
-  margin-left: 6px;
-  font-weight: 500;
-  font-size: 12px;
-  color: var(--muted);
-}
 .plan-row-amt {
   font-weight: 700;
   white-space: nowrap;
@@ -502,13 +676,26 @@ const sortedLimits = computed(() => {
   font-size: 12px;
   color: var(--muted);
 }
-.plan-row-left.over {
-  color: var(--neg);
+.plan-row-left.over,
+.plan-row-left.good {
   font-weight: 600;
 }
+.plan-row-left.over {
+  color: var(--neg);
+}
+.plan-row-left.good {
+  color: var(--pos);
+}
 .empty {
-  padding: 24px 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 22px 16px;
   color: var(--muted);
   text-align: center;
+}
+.empty p {
+  margin: 0;
 }
 </style>

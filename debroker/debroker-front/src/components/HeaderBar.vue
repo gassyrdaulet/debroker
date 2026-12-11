@@ -1,18 +1,31 @@
 <template>
   <header class="hdr">
-    <div class="brand">Финансы</div>
-
-    <div class="hdr-actions">
-      <div class="period">
-        <button class="arr" title="Предыдущий месяц" @click="$emit('shift', -1)">‹</button>
-        <button class="plabel" @click="$emit('changeDates')">{{ label }}</button>
-        <button class="arr" title="Следующий месяц" @click="$emit('shift', 1)">›</button>
+    <div class="top">
+      <h1>{{ title }}</h1>
+      <div class="actions">
+        <button class="icon-btn" title="Обновить" :disabled="loading" @click="$emit('updateAll')">
+          <Ic name="refresh" :size="18" :class="{ spin: loading }" />
+        </button>
+        <button class="avatar" :title="username" @click="confirmLogout">
+          {{ initial }}
+        </button>
       </div>
-      <button class="icon-btn" title="Обновить" :disabled="loading" @click="$emit('updateAll')">
-        <Ic name="refresh" :size="18" :class="{ spin: loading }" />
+    </div>
+
+    <!-- Период: стрелки по краям, название месяца по центру — не зависит от длины подписи -->
+    <div v-if="showPeriod" class="period">
+      <button class="arr" title="Предыдущий месяц" @click="$emit('shift', -1)">
+        <Ic name="chevronLeft" :size="18" />
       </button>
-      <button class="avatar" :title="username" @click="confirmLogout">
-        {{ initial }}
+      <button class="plabel" @click="$emit('changeDates')">
+        <b>{{ monthName }}</b>
+        <small>
+          <Ic name="calendar" :size="12" />
+          {{ rangeText }}
+        </small>
+      </button>
+      <button class="arr" title="Следующий месяц" @click="$emit('shift', 1)">
+        <Ic name="chevronRight" :size="18" />
       </button>
     </div>
   </header>
@@ -23,23 +36,29 @@ import { computed } from "vue";
 import { confirm } from "../confirm";
 
 const emit = defineEmits(["changeDates", "shift", "setIsAuth", "updateAll"]);
-const props = defineProps(["startDate", "endDate", "loading"]);
+const props = defineProps({
+  startDate: Number,
+  endDate: Number,
+  loading: Boolean,
+  title: { type: String, default: "Финансы" },
+  showPeriod: { type: Boolean, default: true },
+});
 
 const username = localStorage.getItem("username") || "";
 const initial = (username[0] || "?").toUpperCase();
 
-const label = computed(() => {
+const MONTHS = ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"];
+const GEN = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
+
+const monthName = computed(() => {
+  const s = new Date(props.startDate);
+  return `${MONTHS[s.getMonth()]} ${s.getFullYear()}`;
+});
+const rangeText = computed(() => {
   const s = new Date(props.startDate);
   const e = new Date(props.endDate);
-  const parts = new Intl.DateTimeFormat("ru-RU", {
-    month: "long",
-    year: "numeric",
-  }).formatToParts(s);
-  const part = (t) => parts.find((p) => p.type === t)?.value ?? "";
-  const monthName = part("month");
-  const name = `${monthName.charAt(0).toUpperCase()}${monthName.slice(1)} ${part("year")}`;
-  const lastDay = new Date(s.getFullYear(), s.getMonth() + 1, 0).getDate();
-  return e.getDate() === lastDay ? name : `${name} · по ${e.getDate()}`;
+  const last = new Date(s.getFullYear(), s.getMonth() + 1, 0).getDate();
+  return e.getDate() === last ? "весь месяц" : `1 – ${e.getDate()} ${GEN[s.getMonth()]}`;
 });
 
 async function confirmLogout() {
@@ -50,43 +69,80 @@ async function confirmLogout() {
     tone: "neutral",
     icon: "logout",
   });
-  if (ok) logout();
+  if (ok) {
+    emit("setIsAuth", false);
+    localStorage.clear();
+  }
 }
-
-const logout = () => {
-  emit("setIsAuth", false);
-  localStorage.clear();
-};
 </script>
 
 <style scoped>
 .hdr {
+  padding: 16px 0 14px;
+}
+.top {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 18px 0 14px;
+  gap: 12px;
+  min-height: 40px;
 }
-.brand {
-  font-size: 21px;
+h1 {
+  margin: 0;
+  min-width: 0;
+  font-size: 24px;
   font-weight: 800;
   letter-spacing: -0.03em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-.hdr-actions {
+.actions {
   display: flex;
-  align-items: center;
   gap: 8px;
+  flex-shrink: 0;
 }
 button {
   font-family: inherit;
   cursor: pointer;
   color: var(--ink);
 }
-.period {
-  display: flex;
-  align-items: center;
-  height: 38px;
-  border: 1px solid var(--line);
+.icon-btn,
+.avatar {
+  width: 40px;
+  height: 40px;
   border-radius: 12px;
+  display: grid;
+  place-items: center;
+}
+.icon-btn {
+  border: 1px solid var(--line);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+.icon-btn:hover {
+  border-color: var(--ink);
+}
+.icon-btn:disabled {
+  cursor: progress;
+  opacity: 0.7;
+}
+.avatar {
+  border: 0;
+  background: var(--ink);
+  color: #fff;
+  font-weight: 800;
+  font-size: 15px;
+}
+
+.period {
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr) 48px;
+  align-items: stretch;
+  height: 56px;
+  margin-top: 14px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
   background: var(--surface);
   box-shadow: var(--shadow);
   overflow: hidden;
@@ -94,53 +150,49 @@ button {
 .period button {
   border: 0;
   background: transparent;
-  height: 100%;
 }
 .arr {
-  width: 28px;
-  font-size: 18px;
-  line-height: 1;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+}
+.arr:first-child {
+  border-right: 1px solid var(--line-soft) !important;
+}
+.arr:last-child {
+  border-left: 1px solid var(--line-soft) !important;
 }
 .arr:hover,
 .plabel:hover {
-  background: rgba(22, 23, 27, 0.06) !important;
+  background: var(--field) !important;
+  color: var(--ink);
 }
 .plabel {
-  padding: 0 6px;
-  font-size: 13px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-width: 0;
+  padding: 0 8px;
+}
+.plabel b {
+  font-size: 16px;
   font-weight: 800;
+  letter-spacing: -0.01em;
   white-space: nowrap;
 }
-.icon-btn {
-  width: 38px;
-  height: 38px;
-  box-shadow: var(--shadow);
-  display: grid;
-  place-items: center;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--surface);
-}
-.avatar {
-  width: 38px;
-  height: 38px;
-  border: 0;
-  border-radius: 12px;
-  background: var(--ink);
-  color: #fff;
-  font-weight: 700;
-  font-size: 14px;
-}
-.period:hover,
-.icon-btn:hover {
-  border-color: var(--ink);
+.plabel small {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
 }
 .spin {
   animation: spin 0.8s linear infinite;
-}
-.icon-btn:disabled {
-  cursor: progress;
-  opacity: 0.7;
 }
 @keyframes spin {
   to {

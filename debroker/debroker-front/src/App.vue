@@ -13,6 +13,8 @@
               <HeaderBar
                 :startDate="startDate"
                 :endDate="endDate"
+                :title="PAGES[currentPage].title"
+                :show-period="currentPage !== 'refs'"
                 @changeDates="showDateModal = true"
                 @shift="shiftMonth"
                 @setIsAuth="setIsAuth"
@@ -51,87 +53,96 @@
 
                 <LimitsScroll
                   :limits="limits"
-                  @setModalOpen="
+                  :incomes="incomes"
+                  :fees="totals.totalFees || 0"
+                  :accounts="accounts"
+                  @edit="
                     (v) => {
                       limitsModal = true;
                       limit = v;
                     }
                   "
-                />
-
-                <div class="gap"></div>
-
-                <TransactionsTabs
-                  :accounts="accounts"
-                  :limits="limits"
-                  :expenses="expenses"
-                  :incomes="incomes"
-                  :transfers="transfers"
-                  :debts="debts"
-                  :debtPayments="debtPayments"
-                  @setModalOpen="
-                    (v, defaultTypeValue) => {
-                      transactionsModal = true;
-                      transaction = v;
-                      defaultType = defaultTypeValue || 'expense';
-                    }
-                  "
+                  @add="openAddToMonth"
                 />
               </template>
 
-              <AnalyticsScreen v-else :startDate="startDate" :endDate="endDate" />
+              <TransactionsTabs
+                v-else-if="currentPage === 'ops'"
+                :accounts="accounts"
+                :limits="limits"
+                :expenses="expenses"
+                :incomes="incomes"
+                :transfers="transfers"
+                :debts="debts"
+                :debtPayments="debtPayments"
+                @tab="(t) => (opsType = t)"
+                @setModalOpen="openTransaction"
+              />
+
+              <AnalyticsScreen
+                v-else-if="currentPage === 'analytics'"
+                :startDate="startDate"
+                :endDate="endDate"
+              />
+
+              <RegistryScreen
+                v-else
+                :categories="categories"
+                :people="people"
+                :initial="registryTarget"
+                @changed="onRegistryChanged"
+                @openDebt="(d) => openTransaction(d)"
+              />
+
+              <!-- Новая операция -->
+              <button
+                v-if="currentPage === 'home' || currentPage === 'ops'"
+                class="fab"
+                title="Новая операция"
+                @click="openTransaction(null, currentPage === 'ops' ? opsType : 'expense')"
+              >
+                <Ic name="plus" :size="26" />
+              </button>
 
               <nav class="bottom-nav">
                 <button
+                  v-for="(p, key) in PAGES"
+                  :key="key"
                   class="bottom-nav-item"
-                  :class="{ active: currentPage === 'home' }"
-                  @click="currentPage = 'home'"
+                  :class="{ active: currentPage === key }"
+                  @click="currentPage = key"
                 >
-                  <Ic name="home" :size="22" />
-                  <span>Главная</span>
-                </button>
-                <button
-                  class="bottom-nav-item"
-                  :class="{ active: currentPage === 'analytics' }"
-                  @click="currentPage = 'analytics'"
-                >
-                  <Ic name="chart" :size="22" />
-                  <span>Аналитика</span>
+                  <Ic :name="p.icon" :size="22" />
+                  <span>{{ p.label }}</span>
                 </button>
               </nav>
             </template>
           </div>
-          <n-modal v-model:show="showDateModal">
-            <n-card class="modal" title="Период" closable @close="showDateModal = false">
-              <MonthGrid :modelValue="monthInput" @update:modelValue="handleMonthChange" />
-              <div class="until">
-                <span>Учитывать по</span>
-                <n-select
-                  size="small"
-                  style="width: 90px"
-                  :value="untilDay"
-                  :options="dayOptions"
-                  @update:value="setUntil"
-                />
-                <span class="muted">число</span>
-              </div>
-              <template #footer>
-                <div class="modal-actions">
-                  <n-button @click="showDateModal = false">Отмена</n-button>
-                  <n-button @click="savePeriodAndUpdate" type="primary">Применить</n-button>
-                </div>
-              </template>
-            </n-card>
-          </n-modal>
+          <PeriodModal
+            v-model:show="showDateModal"
+            :startDate="startDate"
+            :endDate="endDate"
+            @apply="applyPeriod"
+          />
           <AccountsModal
             v-model:show="accountsModal"
             :account="account"
+            :month="currentMonth"
             @updateAll="updateAll"
           />
           <LimitsModal
             v-model:show="limitsModal"
             :limit="limit"
             @updateAll="updateAll"
+            @openRegistry="openRegistryFor"
+          />
+          <AddToMonthModal
+            v-model:show="addModal"
+            :kind="addKind"
+            :month="currentMonth"
+            :limits="limits"
+            :categories="categories"
+            @updateAll="onRegistryChanged"
           />
           <TransactionsModal
             v-model:show="transactionsModal"
@@ -140,7 +151,11 @@
             :accounts="accounts"
             :limits="limits"
             :debts="debts"
+            :categories="categories"
+            :people="people"
+            :month="currentMonth"
             @updateAll="updateAll"
+            @registryChanged="loadRegistries"
           />
           <RolloverModal
             v-model:show="rolloverModal"
@@ -165,11 +180,15 @@ import {
   getTransfers,
   getDebts,
   getDebtPayments,
+  getCategories,
+  getPeople,
 } from "./api";
 import { ruRU, dateRuRU, createDiscreteApi } from "naive-ui";
 import { msToMMyyyy, formatMonthYear } from "./utils";
 
-import MonthGrid from "./components/MonthGrid.vue";
+import PeriodModal from "./components/PeriodModal.vue";
+import RegistryScreen from "./components/RegistryScreen.vue";
+import AddToMonthModal from "./components/AddToMonthModal.vue";
 import LoginForm from "./components/LoginForm.vue";
 import HeaderBar from "./components/HeaderBar.vue";
 import StatsPanel from "./components/StatsPanel.vue";
@@ -270,7 +289,54 @@ const themeOverrides = {
   Switch: { railColorActive: C.ink },
 };
 
-const currentPage = ref("home");
+const PAGES = {
+  home: { label: "Главная", title: "Финансы", icon: "home" },
+  ops: { label: "Операции", title: "Операции", icon: "receipt" },
+  analytics: { label: "Аналитика", title: "Аналитика", icon: "chart" },
+  refs: { label: "Справочники", title: "Справочники", icon: "book" },
+};
+const currentPage = ref(localStorage.getItem("page") || "home");
+if (!PAGES[currentPage.value]) currentPage.value = "home";
+watch(currentPage, (v) => {
+  localStorage.setItem("page", v);
+  window.scrollTo({ top: 0 });
+});
+const opsType = ref("expense");
+
+// ---------- Справочники ----------
+const categories = ref([]);
+const people = ref([]);
+async function loadRegistries() {
+  try {
+    [categories.value, people.value] = await Promise.all([getCategories(), getPeople()]);
+  } catch (e) {
+    if (e?.response?.status !== 404) throw e; // старый сервер без справочников
+  }
+}
+function onRegistryChanged() {
+  loadRegistries();
+  updateAll();
+}
+const registryTarget = ref(null);
+function openRegistryFor(l) {
+  registryTarget.value = { tab: l.kind === "income" ? "income" : "expense", id: l.categoryId };
+  currentPage.value = "refs";
+}
+
+// ---------- Добавление категорий в месяц ----------
+const addModal = ref(false);
+const addKind = ref("expense");
+function openAddToMonth(kind) {
+  addKind.value = kind;
+  loadRegistries();
+  addModal.value = true;
+}
+
+function openTransaction(t, type) {
+  transaction.value = t;
+  defaultType.value = type || "expense";
+  transactionsModal.value = true;
+}
 const totals = ref({
   totalIncome: 0,
   totalInflow: 0,
@@ -306,10 +372,6 @@ const startDate = ref(
 const endDate = ref(
   new Date(today.getFullYear(), today.getMonth() + 1, 0).valueOf(),
 );
-const endDateInput = ref(endDate.value);
-const monthInput = ref(
-  new Date(today.getFullYear(), today.getMonth(), 1).valueOf(),
-);
 
 // ---------- Перенос месяца ----------
 const rolloverModal = ref(false);
@@ -338,23 +400,6 @@ function onRolloverDone(sourceMonth) {
   else updateAll();
 }
 
-const lastDayOf = (ms) => {
-  const d = new Date(ms);
-  return new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
-};
-const untilDay = computed(() => new Date(endDateInput.value).getDate());
-const dayOptions = computed(() =>
-  Array.from({ length: lastDayOf(monthInput.value) }, (_, i) => ({ label: String(i + 1), value: i + 1 })),
-);
-function setUntil(day) {
-  const d = new Date(monthInput.value);
-  endDateInput.value = new Date(d.getFullYear(), d.getMonth(), day).valueOf();
-}
-function handleMonthChange(v) {
-  monthInput.value = v;
-  const d = new Date(v);
-  endDateInput.value = new Date(d.getFullYear(), d.getMonth() + 1, 0).valueOf();
-}
 function shiftMonth(delta) {
   const d = new Date(startDate.value);
   startDate.value = new Date(d.getFullYear(), d.getMonth() + delta, 1).valueOf();
@@ -380,11 +425,6 @@ onBeforeMount(async () => {
   }
 });
 
-watch([showDateModal], () => {
-  endDateInput.value = endDate.value;
-  const d = new Date(endDate.value);
-  monthInput.value = new Date(d.getFullYear(), d.getMonth(), 1).valueOf();
-});
 
 const { message } = createDiscreteApi(["message"]);
 const refreshing = ref(false);
@@ -430,6 +470,7 @@ const updateAll = async (start = startDate.value, end = endDate.value, manual = 
     debts.value = db.map((v) => Object.assign({}, v, { type: "debt" }));
     debtPayments.value = pays.map((v) => Object.assign({}, v, { type: "debtPayment" }));
     loaded.value = true;
+    if (manual || people.value.length) loadRegistries(); // балансы людей меняются с долгами
     if (manual) message.success("Данные обновлены", { duration: 1500 });
   } catch (e) {
     if (seq !== refreshSeq) return;
@@ -451,7 +492,10 @@ window.addEventListener("unhandledrejection", (ev) => {
 
 // первая загрузка — после проверки токена (watch ниже), иначе ложное «сессия истекла»
 watch([isAuth], ([newIsAuth]) => {
-  if (newIsAuth) updateAll();
+  if (newIsAuth) {
+    updateAll();
+    loadRegistries();
+  }
 });
 
 watch([startDate, endDate], async ([startDateNew, endDateNew]) => {
@@ -461,12 +505,10 @@ watch([startDate, endDate], async ([startDateNew, endDateNew]) => {
 
 const setIsAuth = (bool) => (isAuth.value = bool);
 
-const savePeriodAndUpdate = () => {
-  const d = new Date(endDateInput.value);
-  startDate.value = new Date(d.getFullYear(), d.getMonth(), 1).valueOf();
-  endDate.value = endDateInput.value;
-  showDateModal.value = false;
-};
+function applyPeriod(start, end) {
+  startDate.value = start;
+  endDate.value = end;
+}
 </script>
 
 <style>
@@ -508,7 +550,7 @@ body {
 .app {
   max-width: 460px;
   margin: auto;
-  padding: 0 16px 100px 16px;
+  padding: 0 16px calc(170px + env(safe-area-inset-bottom, 0px)) 16px;
 }
 .gap {
   height: 22px;
@@ -742,8 +784,10 @@ body {
   width: 100%;
   max-width: 460px;
   display: flex;
-  justify-content: center;
-  gap: 8px;
+  justify-content: space-around;
+  gap: 4px;
+  padding-left: 8px !important;
+  padding-right: 8px !important;
   background: rgba(255, 255, 255, 0.94);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
@@ -756,17 +800,41 @@ body {
   flex-direction: column;
   align-items: center;
   gap: 2px;
-  min-width: 96px;
+  flex: 1;
+  min-width: 0;
+  max-width: 100px;
   padding: 6px 0;
   border: 0;
   border-radius: 14px;
   background: transparent;
   font: inherit;
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 600;
   color: var(--muted);
   cursor: pointer;
   transition: background 0.15s, color 0.15s;
+  white-space: nowrap;
+}
+/* Кнопка новой операции */
+.fab {
+  position: fixed;
+  right: max(16px, calc(50% - 230px + 16px));
+  bottom: calc(84px + env(safe-area-inset-bottom, 0px));
+  z-index: 11;
+  width: 58px;
+  height: 58px;
+  border: 0;
+  border-radius: 20px;
+  background: var(--ink);
+  color: #fff;
+  display: grid;
+  place-items: center;
+  box-shadow: 0 12px 28px -10px rgba(17, 18, 22, 0.7);
+  cursor: pointer;
+  transition: transform 0.15s;
+}
+.fab:active {
+  transform: scale(0.94);
 }
 .bottom-nav-item.active {
   color: var(--ink);
@@ -804,12 +872,5 @@ html {
 }
 .n-modal-body-wrapper .n-modal-scroll-content {
   padding: 16px 0;
-}
-.until {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-top: 16px;
-  font-size: 14px;
 }
 </style>

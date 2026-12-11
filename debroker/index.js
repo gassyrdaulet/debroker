@@ -17,7 +17,8 @@ if (!process.env.SECRET_KEY || !process.env.USERS_JSON) {
 
 const app = express();
 
-app.use(express.static(path.join(__dirname, ".public")));
+// STATIC_DIR — другая папка со сборкой (для тестов); по умолчанию .public
+app.use(express.static(process.env.STATIC_DIR || path.join(__dirname, ".public")));
 app.use(express.json());
 const router = express.Router();
 
@@ -149,7 +150,7 @@ function parseName(name, what) {
   if (typeof name !== "string" || name.trim().length === 0 || name.length > 50) {
     throw bad(`Некорректное название ${what}`);
   }
-  return name.trim();
+  return name.trim().replace(/\s+/g, " ");
 }
 
 function parseMonth(month) {
@@ -201,7 +202,7 @@ async function accountsWithBalance(username, months, from, exclusiveTo) {
       GROUP BY dp.accountId
     ) p ON p.accountId = a.id
     LEFT JOIN (
-      SELECT accountId, SUM(amount) AS sumOut
+      SELECT accountId, SUM(amount + COALESCE(fee, 0)) AS sumOut
       FROM transfers
       WHERE date >= ? AND date < ? AND user = ?
       GROUP BY accountId
@@ -271,6 +272,12 @@ router.get(
       [from, exclusiveTo, username],
     );
 
+    // Комиссии за переводы — тоже расходы
+    const fees = await q.get(
+      "SELECT COALESCE(SUM(fee), 0) AS v FROM transfers WHERE date >= ? AND date < ? AND user = ?",
+      [from, exclusiveTo, username],
+    );
+
     // Движение денег из-за долгов за период (займы и погашения)
     const debtIn = await q.get(
       `SELECT COALESCE(SUM(CASE WHEN direction = 'lent' THEN -amount ELSE amount END), 0) AS v
@@ -301,7 +308,9 @@ router.get(
     const rest = (dir) => outstanding.find((r) => r.direction === dir)?.rest || 0;
 
     const limits = await q.get(
-      `SELECT COALESCE(SUM(amount), 0) AS totalLimits FROM limits
+      `SELECT COALESCE(SUM(CASE WHEN kind = 'expense' THEN amount END), 0) AS totalLimits,
+              COALESCE(SUM(CASE WHEN kind = 'income' THEN amount END), 0) AS totalIncomePlan
+       FROM limits
        WHERE month IN (${marks(months)}) AND isDeleted = 0 AND user = ?`,
       [...months, username],
     );
@@ -313,8 +322,11 @@ router.get(
 
     return {
       ...ops,
+      totalExpense: ops.totalExpense + fees.v,
+      totalFees: fees.v,
       totalOpenings: accounts.totalOpenings,
       totalLimits: limits.totalLimits,
+      totalIncomePlan: limits.totalIncomePlan,
       // поток денег по долгам за период: входит в баланс
       totalDebt: debtIn.v + debtPay.v,
       // сколько я должен / сколько должны мне на конец периода
@@ -324,8 +336,188 @@ router.get(
   }),
 );
 
-// ---------- Планы ----------
+// ---------- Справочник категорий (расходы и источники дохода) ----------
 
+const KINDS = ["expense", "income"];
+const parseKind = (k) => {
+  if (!KINDS.includes(k)) throw bad("Некорректный тип категории");
+  return k;
+};
+const normName = (s) =>
+  String(s || "")
+    .toLowerCase()
+    .replace(/[«»“”„"']/g, '"')
+    .replace(/\s+/g, " ")
+    .trim();
+
+// Категория по id или новая по названию (если такая уже есть в справочнике — она же)
+async function ensureCategory(username, kind, { categoryId, name }) {
+  if (categoryId) {
+    const c = await q.get("SELECT * FROM categories WHERE id = ? AND user = ?", [categoryId, username]);
+    if (!c) throw bad("Категория не найдена");
+    if (c.kind !== kind) throw bad("Категория другого типа");
+    return c;
+  }
+  const n = parseName(name, kind === "income" ? "источника дохода" : "категории");
+  const all = await q.all("SELECT * FROM categories WHERE kind = ? AND user = ?", [kind, username]);
+  const same = all.find((c) => normName(c.name) === normName(n));
+  if (same) {
+    if (same.isArchived) await q.run("UPDATE categories SET isArchived = 0 WHERE id = ?", [same.id]);
+    return { ...same, isArchived: 0 };
+  }
+  const r = await q.run("INSERT INTO categories (kind, name, user) VALUES (?, ?, ?)", [kind, n, username]);
+  return { id: r.lastID, kind, name: n, recurring: 0, isArchived: 0, user: username };
+}
+
+// Список справочника + последняя сумма плана и сколько месяцев использовалась
+router.get(
+  "/categories",
+  authenticate,
+  handle(async (req) => {
+    const { username } = req.user;
+    const rows = await q.all(
+      `
+      SELECT c.*,
+        (SELECT COUNT(*) FROM limits l WHERE l.categoryId = c.id AND l.isDeleted = 0) AS monthsCount,
+        (SELECT l.amount FROM limits l WHERE l.categoryId = c.id AND l.isDeleted = 0
+           ORDER BY CAST(substr(l.month, 3) AS INTEGER) DESC, CAST(substr(l.month, 1, 2) AS INTEGER) DESC LIMIT 1) AS lastAmount,
+        (SELECT l.month FROM limits l WHERE l.categoryId = c.id AND l.isDeleted = 0
+           ORDER BY CAST(substr(l.month, 3) AS INTEGER) DESC, CAST(substr(l.month, 1, 2) AS INTEGER) DESC LIMIT 1) AS lastMonth,
+        (SELECT COUNT(*) FROM operations o WHERE o.categoryId = c.id) AS opsCount
+      FROM categories c
+      WHERE c.user = ?
+      ORDER BY c.isArchived, c.name COLLATE NOCASE
+      `,
+      [username],
+    );
+    return req.query.kind ? rows.filter((r) => r.kind === req.query.kind) : rows;
+  }),
+);
+
+// История категории по месяцам: план и факт
+router.get(
+  "/categories/:id/history",
+  authenticate,
+  handle(async (req) => {
+    const { username } = req.user;
+    const c = await q.get("SELECT * FROM categories WHERE id = ? AND user = ?", [req.params.id, username]);
+    if (!c) throw new HttpError(404, "Категория не найдена");
+    const months = await q.all(
+      "SELECT month, SUM(amount) AS amount FROM limits WHERE categoryId = ? AND isDeleted = 0 AND user = ? GROUP BY month",
+      [c.id, username],
+    );
+    const facts =
+      c.kind === "expense"
+        ? await q.all(
+            `SELECT o.date, o.amount FROM operations o JOIN limits l ON l.id = o.limitId
+             WHERE l.categoryId = ? AND o.type = 'expense' AND o.user = ?`,
+            [c.id, username],
+          )
+        : await q.all(
+            "SELECT date, amount FROM operations WHERE categoryId = ? AND type = 'income' AND user = ?",
+            [c.id, username],
+          );
+    const map = new Map();
+    const row = (m) => map.get(m) || map.set(m, { month: m, plan: 0, fact: 0, count: 0 }).get(m);
+    for (const m of months) row(m.month).plan = m.amount;
+    for (const o of facts) {
+      const d = String(o.date);
+      const r = row(d.slice(5, 7) + d.slice(0, 4));
+      r.fact += o.amount;
+      r.count++;
+    }
+    const key = (m) => Number(m.slice(2)) * 100 + Number(m.slice(0, 2));
+    return { category: c, months: [...map.values()].sort((a, b) => key(b.month) - key(a.month)) };
+  }),
+);
+
+router.post(
+  "/categories",
+  authenticate,
+  handle(async (req) => {
+    const c = await ensureCategory(req.user.username, parseKind(req.body.kind), { name: req.body.name });
+    if (req.body.recurring !== undefined) {
+      await q.run("UPDATE categories SET recurring = ? WHERE id = ?", [req.body.recurring ? 1 : 0, c.id]);
+    }
+    return c;
+  }),
+);
+
+// Переименование меняет название во всех месяцах и операциях
+router.put(
+  "/categories/:id",
+  authenticate,
+  handle(async (req) => {
+    const { username } = req.user;
+    const c = await q.get("SELECT * FROM categories WHERE id = ? AND user = ?", [req.params.id, username]);
+    if (!c) throw new HttpError(404, "Категория не найдена");
+    const name = req.body.name !== undefined ? parseName(req.body.name, "категории") : c.name;
+    if (normName(name) !== normName(c.name)) {
+      const clash = (await q.all("SELECT * FROM categories WHERE kind = ? AND user = ? AND id != ?", [c.kind, username, c.id]))
+        .find((x) => normName(x.name) === normName(name));
+      if (clash) throw bad(`«${clash.name}» уже есть в справочнике`);
+    }
+    const recurring = req.body.recurring !== undefined ? (req.body.recurring ? 1 : 0) : c.recurring;
+    const isArchived = req.body.isArchived !== undefined ? (req.body.isArchived ? 1 : 0) : c.isArchived;
+    await q.exec("BEGIN");
+    try {
+      await q.run("UPDATE categories SET name = ?, recurring = ?, isArchived = ? WHERE id = ?", [name, recurring, isArchived, c.id]);
+      await q.run("UPDATE limits SET name = ? WHERE categoryId = ?", [name, c.id]);
+      await q.run("UPDATE operations SET category = ? WHERE categoryId = ?", [name, c.id]);
+      await q.exec("COMMIT");
+    } catch (e) {
+      await q.exec("ROLLBACK").catch(() => {});
+      throw e;
+    }
+    return { ...c, name, recurring, isArchived };
+  }),
+);
+
+// Объединить категорию с другой: все месяцы и операции переходят в target.
+// Если в одном месяце есть обе — планы складываются, расходы переносятся.
+router.post(
+  "/categories/:id/merge",
+  authenticate,
+  handle(async (req) => {
+    const { username } = req.user;
+    const src = await q.get("SELECT * FROM categories WHERE id = ? AND user = ?", [req.params.id, username]);
+    const dst = await q.get("SELECT * FROM categories WHERE id = ? AND user = ?", [req.body.intoId, username]);
+    if (!src || !dst) throw new HttpError(404, "Категория не найдена");
+    if (src.id === dst.id) throw bad("Нельзя объединить категорию саму с собой");
+    if (src.kind !== dst.kind) throw bad("Категории разного типа");
+    await q.exec("BEGIN");
+    try {
+      const rows = await q.all("SELECT * FROM limits WHERE categoryId = ? AND user = ?", [src.id, username]);
+      for (const l of rows) {
+        const twin = l.isDeleted
+          ? null
+          : await q.get(
+              "SELECT * FROM limits WHERE categoryId = ? AND month = ? AND isDeleted = 0 AND user = ?",
+              [dst.id, l.month, username],
+            );
+        if (twin) {
+          await q.run("UPDATE limits SET amount = amount + ? WHERE id = ?", [l.amount, twin.id]);
+          await q.run("UPDATE operations SET limitId = ? WHERE limitId = ?", [twin.id, l.id]);
+          await q.run("UPDATE limits SET isDeleted = 1, categoryId = ?, name = ? WHERE id = ?", [dst.id, dst.name, l.id]);
+        } else {
+          await q.run("UPDATE limits SET categoryId = ?, name = ? WHERE id = ?", [dst.id, dst.name, l.id]);
+        }
+      }
+      await q.run("UPDATE operations SET categoryId = ?, category = ? WHERE categoryId = ? AND user = ?", [dst.id, dst.name, src.id, username]);
+      if (src.recurring && !dst.recurring) await q.run("UPDATE categories SET recurring = 1 WHERE id = ?", [dst.id]);
+      await q.run("DELETE FROM categories WHERE id = ?", [src.id]);
+      await q.exec("COMMIT");
+    } catch (e) {
+      await q.exec("ROLLBACK").catch(() => {});
+      throw e;
+    }
+    return { message: "Категории объединены", id: dst.id };
+  }),
+);
+
+// ---------- Планы месяца (категории в месяце) ----------
+
+// Для расходов totalSpent — траты по категории, для доходов — полученное по источнику
 router.get(
   "/limits",
   authenticate,
@@ -334,60 +526,121 @@ router.get(
     const { from, exclusiveTo, months } = period(req.query);
     const rows = await q.all(
       `
-      SELECT l.*, COALESCE(SUM(o.amount), 0) AS totalSpent
+      SELECT l.*, COALESCE(c.name, l.name) AS name, COALESCE(c.recurring, l.recurring) AS recurring,
+        COALESCE(sp.total, 0) + COALESCE(inc.total, 0) AS totalSpent,
+        COALESCE(sp.cnt, 0) + COALESCE(inc.cnt, 0) AS opsCount
       FROM limits l
-      LEFT JOIN operations o ON o.limitId = l.id AND o.type = 'expense'
-        AND o.date >= ? AND o.date < ?
+      LEFT JOIN categories c ON c.id = l.categoryId
+      LEFT JOIN (
+        SELECT limitId, SUM(amount) AS total, COUNT(*) AS cnt FROM operations
+        WHERE type = 'expense' AND date >= ? AND date < ? AND user = ?
+        GROUP BY limitId
+      ) sp ON sp.limitId = l.id AND l.kind = 'expense'
+      LEFT JOIN (
+        SELECT categoryId, SUM(amount) AS total, COUNT(*) AS cnt FROM operations
+        WHERE type = 'income' AND date >= ? AND date < ? AND user = ?
+        GROUP BY categoryId
+      ) inc ON inc.categoryId = l.categoryId AND l.kind = 'income'
       WHERE l.month IN (${marks(months)}) AND l.isDeleted = 0 AND l.user = ?
-      GROUP BY l.id
       `,
-      [from, exclusiveTo, ...months, username],
+      [from, exclusiveTo, username, from, exclusiveTo, username, ...months, username],
     );
-    rows.sort((a, b) => parseInt(a.month) - parseInt(b.month));
+    rows.sort((a, b) => parseInt(a.month) - parseInt(b.month) || a.name.localeCompare(b.name, "ru"));
     return rows;
   }),
 );
 
-function limitBody(body) {
-  const { name, amount, month, recurring } = body;
-  if (!name || isBlank(amount) || !month) throw bad("Не все поля заполнены");
-  return {
-    name: parseName(name, "категории"),
-    amount: parseAmount(amount),
-    month: parseMonth(month),
-    recurring: recurring ? 1 : 0,
-  };
+async function addLimit(username, { kind, categoryId, name, amount, month, recurring }) {
+  const c = await ensureCategory(username, kind, { categoryId, name });
+  const exists = await q.get(
+    "SELECT id FROM limits WHERE categoryId = ? AND month = ? AND isDeleted = 0 AND user = ?",
+    [c.id, month, username],
+  );
+  if (exists) throw bad(`«${c.name}» уже есть в этом месяце`);
+  if (recurring !== undefined) {
+    await q.run("UPDATE categories SET recurring = ? WHERE id = ?", [recurring ? 1 : 0, c.id]);
+  }
+  const r = await q.run(
+    "INSERT INTO limits (name, amount, month, recurring, isDeleted, user, categoryId, kind) VALUES (?, ?, ?, 0, 0, ?, ?, ?)",
+    [c.name, amount, month, username, c.id, kind],
+  );
+  return { id: r.lastID, categoryId: c.id, name: c.name, kind, amount, month };
 }
+
+const limitAmount = (a) => (isBlank(a) ? 0 : parseAmount(a));
 
 router.post(
   "/limits",
   authenticate,
   handle(async (req) => {
-    const l = limitBody(req.body);
-    const r = await q.run(
-      "INSERT INTO limits (name, amount, month, recurring, isDeleted, user) VALUES (?, ?, ?, ?, 0, ?)",
-      [l.name, l.amount, l.month, l.recurring, req.user.username],
-    );
-    return { id: r.lastID, ...l, isDeleted: 0 };
+    const { kind = "expense", categoryId, name, amount, month, recurring } = req.body;
+    return addLimit(req.user.username, {
+      kind: parseKind(kind),
+      categoryId,
+      name,
+      amount: limitAmount(amount),
+      month: parseMonth(month),
+      recurring,
+    });
   }),
 );
 
+// Добавить в месяц несколько категорий из справочника: items [{ categoryId, amount }]
+router.post(
+  "/limits/bulk",
+  authenticate,
+  handle(async (req) => {
+    const { username } = req.user;
+    const month = parseMonth(req.body.month);
+    const items = Array.isArray(req.body.items) ? req.body.items : [];
+    if (!items.length) throw bad("Ничего не выбрано");
+    let created = 0;
+    await q.exec("BEGIN");
+    try {
+      for (const it of items) {
+        const c = await q.get("SELECT * FROM categories WHERE id = ? AND user = ?", [it.categoryId, username]);
+        if (!c) throw bad("Категория не найдена");
+        const exists = await q.get(
+          "SELECT id FROM limits WHERE categoryId = ? AND month = ? AND isDeleted = 0 AND user = ?",
+          [c.id, month, username],
+        );
+        if (exists) continue;
+        await q.run(
+          "INSERT INTO limits (name, amount, month, recurring, isDeleted, user, categoryId, kind) VALUES (?, ?, ?, 0, 0, ?, ?, ?)",
+          [c.name, limitAmount(it.amount), month, username, c.id, c.kind],
+        );
+        if (c.isArchived) await q.run("UPDATE categories SET isArchived = 0 WHERE id = ?", [c.id]);
+        created++;
+      }
+      await q.exec("COMMIT");
+    } catch (e) {
+      await q.exec("ROLLBACK").catch(() => {});
+      throw e;
+    }
+    return { created };
+  }),
+);
+
+// Изменить сумму плана в месяце; recurring относится к категории
 router.put(
   "/limits/:id",
   authenticate,
   handle(async (req) => {
+    const { username } = req.user;
     const id = parseInt(req.params.id);
     if (isNaN(id)) throw bad("Некорректный ID");
-    const l = limitBody(req.body);
-    const r = await q.run(
-      "UPDATE limits SET name = ?, amount = ?, month = ?, recurring = ? WHERE id = ? AND user = ?",
-      [l.name, l.amount, l.month, l.recurring, id, req.user.username],
-    );
-    if (r.changes === 0) throw new HttpError(404, "План с таким ID не найден");
-    return { message: "План обновлен", id, ...l };
+    const l = await q.get("SELECT * FROM limits WHERE id = ? AND user = ?", [id, username]);
+    if (!l) throw new HttpError(404, "План с таким ID не найден");
+    const amount = limitAmount(req.body.amount);
+    await q.run("UPDATE limits SET amount = ? WHERE id = ?", [amount, id]);
+    if (req.body.recurring !== undefined && l.categoryId) {
+      await q.run("UPDATE categories SET recurring = ? WHERE id = ?", [req.body.recurring ? 1 : 0, l.categoryId]);
+    }
+    return { message: "План обновлен", id, amount };
   }),
 );
 
+// Убрать категорию из месяца (расходы по ней останутся)
 router.delete(
   "/limits/:id",
   authenticate,
@@ -397,6 +650,136 @@ router.delete(
       req.user.username,
     ]);
     return { message: "План удален" };
+  }),
+);
+
+// ---------- Справочник людей ----------
+
+// Объединить человека с другим: все долги переходят к target
+router.post(
+  "/people/:id/merge",
+  authenticate,
+  handle(async (req) => {
+    const { username } = req.user;
+    const src = await q.get("SELECT * FROM people WHERE id = ? AND user = ?", [req.params.id, username]);
+    const dst = await q.get("SELECT * FROM people WHERE id = ? AND user = ?", [req.body.intoId, username]);
+    if (!src || !dst) throw new HttpError(404, "Человек не найден");
+    if (src.id === dst.id) throw bad("Нельзя объединить человека с самим собой");
+    await q.exec("BEGIN");
+    try {
+      await q.run("UPDATE debts SET personId = ?, debtFrom = ? WHERE personId = ? AND user = ?", [dst.id, dst.name, src.id, username]);
+      await q.run("DELETE FROM people WHERE id = ?", [src.id]);
+      await q.exec("COMMIT");
+    } catch (e) {
+      await q.exec("ROLLBACK").catch(() => {});
+      throw e;
+    }
+    return { message: "Объединено", id: dst.id };
+  }),
+);
+
+async function ensurePerson(username, { personId, name }) {
+  if (personId) {
+    const p = await q.get("SELECT * FROM people WHERE id = ? AND user = ?", [personId, username]);
+    if (!p) throw bad("Человек не найден");
+    return p;
+  }
+  const n = parseName(name, "человека");
+  const all = await q.all("SELECT * FROM people WHERE user = ?", [username]);
+  const same = all.find((p) => normName(p.name) === normName(n));
+  if (same) {
+    if (same.isArchived) await q.run("UPDATE people SET isArchived = 0 WHERE id = ?", [same.id]);
+    return same;
+  }
+  const r = await q.run("INSERT INTO people (name, user) VALUES (?, ?)", [n, username]);
+  return { id: r.lastID, name: n, comment: null, isArchived: 0, user: username };
+}
+
+// Люди + сколько сейчас должен я / должны мне (на сегодня, по всем месяцам)
+router.get(
+  "/people",
+  authenticate,
+  handle(async (req) => {
+    const { username } = req.user;
+    return q.all(
+      `
+      SELECT p.*,
+        COUNT(d.id) AS debtsCount,
+        MAX(d.date) AS lastDate,
+        COALESCE(SUM(CASE WHEN d.direction = 'borrowed' THEN MAX(d.amount - COALESCE(pp.paid, 0), 0) END), 0) AS owe,
+        COALESCE(SUM(CASE WHEN d.direction = 'lent' THEN MAX(d.amount - COALESCE(pp.paid, 0), 0) END), 0) AS owed
+      FROM people p
+      LEFT JOIN debts d ON d.personId = p.id AND d.user = p.user
+      LEFT JOIN (SELECT debtId, SUM(amount) AS paid FROM debt_payments GROUP BY debtId) pp ON pp.debtId = d.id
+      WHERE p.user = ?
+      GROUP BY p.id
+      ORDER BY p.isArchived, p.name COLLATE NOCASE
+      `,
+      [username],
+    );
+  }),
+);
+
+// Все долги человека с погашениями
+router.get(
+  "/people/:id/debts",
+  authenticate,
+  handle(async (req) => {
+    const { username } = req.user;
+    const person = await q.get("SELECT * FROM people WHERE id = ? AND user = ?", [req.params.id, username]);
+    if (!person) throw new HttpError(404, "Человек не найден");
+    const debts = await q.all(
+      `SELECT d.*, a.name AS accountName, a.month AS accountMonth FROM debts d
+       LEFT JOIN accounts a ON a.id = d.accountId
+       WHERE d.personId = ? AND d.user = ? ORDER BY d.date DESC, d.id DESC`,
+      [person.id, username],
+    );
+    const ids = debts.map((d) => d.id);
+    const payments = ids.length
+      ? await q.all(
+          `SELECT p.*, a.name AS accountName FROM debt_payments p
+           LEFT JOIN accounts a ON a.id = p.accountId
+           WHERE p.debtId IN (${marks(ids)}) AND p.user = ? ORDER BY p.date, p.id`,
+          [...ids, username],
+        )
+      : [];
+    return {
+      person,
+      debts: debts.map((d) => {
+        const own = payments.filter((p) => p.debtId === d.id);
+        const paidTotal = own.reduce((s, p) => s + p.amount, 0);
+        const remaining = Math.max(0, Math.round((d.amount - paidTotal) * 100) / 100);
+        return { ...d, type: "debt", payments: own, paidTotal, remaining, paid: remaining <= 0.005 ? 1 : 0 };
+      }),
+    };
+  }),
+);
+
+router.post(
+  "/people",
+  authenticate,
+  handle(async (req) => ensurePerson(req.user.username, { name: req.body.name })),
+);
+
+// Переименование меняет имя во всех долгах
+router.put(
+  "/people/:id",
+  authenticate,
+  handle(async (req) => {
+    const { username } = req.user;
+    const p = await q.get("SELECT * FROM people WHERE id = ? AND user = ?", [req.params.id, username]);
+    if (!p) throw new HttpError(404, "Человек не найден");
+    const name = req.body.name !== undefined ? parseName(req.body.name, "человека") : p.name;
+    if (normName(name) !== normName(p.name)) {
+      const clash = (await q.all("SELECT * FROM people WHERE user = ? AND id != ?", [username, p.id]))
+        .find((x) => normName(x.name) === normName(name));
+      if (clash) throw bad(`«${clash.name}» уже есть в справочнике`);
+    }
+    const comment = req.body.comment !== undefined ? parseComment(req.body.comment) : p.comment;
+    const isArchived = req.body.isArchived !== undefined ? (req.body.isArchived ? 1 : 0) : p.isArchived;
+    await q.run("UPDATE people SET name = ?, comment = ?, isArchived = ? WHERE id = ?", [name, comment, isArchived, p.id]);
+    await q.run("UPDATE debts SET debtFrom = ? WHERE personId = ?", [name, p.id]);
+    return { ...p, name, comment, isArchived };
   }),
 );
 
@@ -412,11 +795,20 @@ router.get(
 );
 
 function accountBody(body) {
-  const { name, month, opening } = body;
+  const { name, month, opening, color } = body;
   if (!name || !month || isBlank(opening)) throw bad("Не все поля заполнены");
   const n = parseFloat(opening);
   if (isNaN(n)) throw bad("Остаток должен быть числом");
-  return { name: parseName(name, "счета"), month: parseMonth(month), opening: n };
+  if (color && !/^[a-z]{2,16}$/.test(color)) throw bad("Некорректный цвет");
+  return { name: parseName(name, "счета"), month: parseMonth(month), opening: n, color: color || null };
+}
+
+// Цвет карточки общий для счёта во всех месяцах (счета связаны по названию)
+async function syncAccountColor(username, name, color) {
+  const rows = await q.all("SELECT id, name FROM accounts WHERE user = ?", [username]);
+  for (const r of rows) {
+    if (normName(r.name) === normName(name)) await q.run("UPDATE accounts SET color = ? WHERE id = ?", [color, r.id]);
+  }
 }
 
 router.post(
@@ -425,9 +817,10 @@ router.post(
   handle(async (req) => {
     const a = accountBody(req.body);
     const r = await q.run(
-      "INSERT INTO accounts (name, opening, month, isDeleted, user) VALUES (?, ?, ?, 0, ?)",
-      [a.name, a.opening, a.month, req.user.username],
+      "INSERT INTO accounts (name, opening, month, color, isDeleted, user) VALUES (?, ?, ?, ?, 0, ?)",
+      [a.name, a.opening, a.month, a.color, req.user.username],
     );
+    if (a.color) await syncAccountColor(req.user.username, a.name, a.color);
     return { id: r.lastID, ...a, isDeleted: 0 };
   }),
 );
@@ -440,10 +833,11 @@ router.put(
     if (isNaN(id)) throw bad("Некорректный ID");
     const a = accountBody(req.body);
     const r = await q.run(
-      "UPDATE accounts SET name = ?, opening = ?, month = ? WHERE id = ? AND user = ?",
-      [a.name, a.opening, a.month, id, req.user.username],
+      "UPDATE accounts SET name = ?, opening = ?, month = ?, color = ? WHERE id = ? AND user = ?",
+      [a.name, a.opening, a.month, a.color, id, req.user.username],
     );
     if (r.changes === 0) throw new HttpError(404, "Счет с таким ID не найден");
+    await syncAccountColor(req.user.username, a.name, a.color);
     return { message: "Счет обновлен", id, ...a };
   }),
 );
@@ -471,16 +865,19 @@ router.get(
     return q.all(
       `
       SELECT
-        operations.*,
-        limits.name AS limitName,
-        limits.amount AS limitAmount,
-        limits.month AS limitMonth,
-        accounts.name AS accountName,
-        accounts.month AS accountMonth
-      FROM operations
-      LEFT JOIN limits ON operations.limitId = limits.id AND limits.user = ?
-      LEFT JOIN accounts ON operations.accountId = accounts.id AND accounts.user = ?
-      WHERE operations.date >= ? AND operations.date < ? AND operations.user = ?
+        o.id, o.type, o.limitId, o.accountId, o.amount, o.date, o.comment, o.user,
+        CASE WHEN o.type = 'expense' THEN l.categoryId ELSE o.categoryId END AS categoryId,
+        CASE WHEN o.type = 'inflow' THEN o.category ELSE COALESCE(c.name, o.category, l.name) END AS category,
+        COALESCE(c.name, l.name) AS limitName,
+        l.amount AS limitAmount,
+        l.month AS limitMonth,
+        a.name AS accountName,
+        a.month AS accountMonth
+      FROM operations o
+      LEFT JOIN limits l ON o.limitId = l.id AND l.user = ?
+      LEFT JOIN categories c ON c.id = (CASE WHEN o.type = 'expense' THEN l.categoryId ELSE o.categoryId END)
+      LEFT JOIN accounts a ON o.accountId = a.id AND a.user = ?
+      WHERE o.date >= ? AND o.date < ? AND o.user = ?
       `,
       [username, username, from, exclusiveTo, username],
     );
@@ -489,8 +886,8 @@ router.get(
 
 const OPERATION_TYPES = ["income", "expense", "inflow"];
 
-function operationBody(body, { dateRequired }) {
-  const { type, category, limitId, accountId, amount, date, comment } = body;
+async function operationBody(username, body, { dateRequired }) {
+  const { type, category, categoryId, categoryName, limitId, accountId, amount, date, comment } = body;
   if (!type || isBlank(amount) || !accountId) {
     throw bad("Не все обязательные поля заполнены");
   }
@@ -498,15 +895,19 @@ function operationBody(body, { dateRequired }) {
     throw bad("Некорректный тип операции (ожидается 'income', 'expense' или 'inflow')");
   }
   const cat = typeof category === "string" ? category.trim() : "";
-  if (type === "income" && !cat) {
-    throw bad("Для доходов необходимо указать категорию");
+  let source = null;
+  if (type === "income") {
+    // источник дохода — из справочника (или новый по названию)
+    if (!categoryId && !categoryName && !cat) throw bad("Для доходов необходимо указать источник");
+    source = await ensureCategory(username, "income", { categoryId, name: categoryName || cat });
   }
   if (type === "expense" && (!limitId || isNaN(parseInt(limitId)))) {
     throw bad("Для расходов необходимо указать категорию");
   }
   return {
     type,
-    category: type === "expense" ? null : cat || null,
+    category: type === "expense" ? null : source ? source.name : cat || null,
+    categoryId: source ? source.id : null,
     limitId: type === "expense" ? limitId : null,
     accountId,
     amount: parseAmount(amount),
@@ -519,10 +920,10 @@ router.post(
   "/operations",
   authenticate,
   handle(async (req) => {
-    const o = operationBody(req.body, { dateRequired: false });
+    const o = await operationBody(req.user.username, req.body, { dateRequired: false });
     const r = await q.run(
-      "INSERT INTO operations (type, category, limitId, accountId, amount, date, comment, user) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-      [o.type, o.category, o.limitId, o.accountId, o.amount, o.date, o.comment, req.user.username],
+      "INSERT INTO operations (type, category, categoryId, limitId, accountId, amount, date, comment, user) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      [o.type, o.category, o.categoryId, o.limitId, o.accountId, o.amount, o.date, o.comment, req.user.username],
     );
     return { id: r.lastID, ...o };
   }),
@@ -534,10 +935,10 @@ router.put(
   handle(async (req) => {
     const id = parseInt(req.params.id);
     if (isNaN(id)) throw bad("Некорректный ID операции");
-    const o = operationBody(req.body, { dateRequired: true });
+    const o = await operationBody(req.user.username, req.body, { dateRequired: true });
     const r = await q.run(
-      "UPDATE operations SET type = ?, category = ?, limitId = ?, accountId = ?, amount = ?, date = ?, comment = ? WHERE id = ? AND user = ?",
-      [o.type, o.category, o.limitId, o.accountId, o.amount, o.date, o.comment, id, req.user.username],
+      "UPDATE operations SET type = ?, category = ?, categoryId = ?, limitId = ?, accountId = ?, amount = ?, date = ?, comment = ? WHERE id = ? AND user = ?",
+      [o.type, o.category, o.categoryId, o.limitId, o.accountId, o.amount, o.date, o.comment, id, req.user.username],
     );
     if (r.changes === 0) throw new HttpError(404, "Операция не найдена");
     return { message: "Операция обновлена" };
@@ -583,14 +984,16 @@ router.get(
 );
 
 function transferBody(body, { dateRequired }) {
-  const { accountId, accountToId, amount, date, comment } = body;
+  const { accountId, accountToId, amount, fee, date, comment } = body;
   if (!accountId || !accountToId || isBlank(amount)) {
     throw bad("Не все обязательные поля заполнены");
   }
+  if (String(accountId) === String(accountToId)) throw bad("Счета перевода должны различаться");
   return {
     accountId,
     accountToId,
     amount: parseAmount(amount),
+    fee: isBlank(fee) ? 0 : parseAmount(fee),
     date: parseDateTime(date, { required: dateRequired }),
     comment: parseComment(comment),
   };
@@ -602,8 +1005,8 @@ router.post(
   handle(async (req) => {
     const t = transferBody(req.body, { dateRequired: false });
     const r = await q.run(
-      "INSERT INTO transfers (accountId, accountToId, amount, date, comment, user) VALUES (?, ?, ?, ?, ?, ?)",
-      [t.accountId, t.accountToId, t.amount, t.date, t.comment, req.user.username],
+      "INSERT INTO transfers (accountId, accountToId, amount, fee, date, comment, user) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      [t.accountId, t.accountToId, t.amount, t.fee, t.date, t.comment, req.user.username],
     );
     return { id: r.lastID, ...t };
   }),
@@ -617,8 +1020,8 @@ router.put(
     if (isNaN(id)) throw bad("Некорректный ID операции");
     const t = transferBody(req.body, { dateRequired: true });
     const r = await q.run(
-      "UPDATE transfers SET accountToId = ?, accountId = ?, amount = ?, date = ?, comment = ? WHERE id = ? AND user = ?",
-      [t.accountToId, t.accountId, t.amount, t.date, t.comment, id, req.user.username],
+      "UPDATE transfers SET accountToId = ?, accountId = ?, amount = ?, fee = ?, date = ?, comment = ? WHERE id = ? AND user = ?",
+      [t.accountToId, t.accountId, t.amount, t.fee, t.date, t.comment, id, req.user.username],
     );
     if (r.changes === 0) throw new HttpError(404, "Операция не найдена");
     return { message: "Операция обновлена" };
@@ -697,19 +1100,16 @@ router.get(
   }),
 );
 
-function debtBody(body, { dateRequired }) {
-  const { debtFrom, direction = "borrowed", accountId, amount, date, comment } = body;
-  if (
-    isBlank(amount) ||
-    !accountId ||
-    typeof debtFrom !== "string" ||
-    debtFrom.trim().length === 0 ||
-    !["borrowed", "lent"].includes(direction)
-  ) {
+async function debtBody(username, body, { dateRequired }) {
+  const { debtFrom, personId, direction = "borrowed", accountId, amount, date, comment } = body;
+  const hasName = typeof debtFrom === "string" && debtFrom.trim().length > 0;
+  if (isBlank(amount) || !accountId || (!personId && !hasName) || !["borrowed", "lent"].includes(direction)) {
     throw bad("Не все обязательные поля заполнены");
   }
+  const person = await ensurePerson(username, { personId, name: debtFrom });
   return {
-    debtFrom: debtFrom.trim(),
+    debtFrom: person.name,
+    personId: person.id,
     direction,
     accountId,
     amount: parseAmount(amount),
@@ -722,10 +1122,10 @@ router.post(
   "/debts",
   authenticate,
   handle(async (req) => {
-    const d = debtBody(req.body, { dateRequired: false });
+    const d = await debtBody(req.user.username, req.body, { dateRequired: false });
     const r = await q.run(
-      "INSERT INTO debts (paid, direction, debtFrom, accountId, amount, date, comment, user) VALUES (0, ?, ?, ?, ?, ?, ?, ?)",
-      [d.direction, d.debtFrom, d.accountId, d.amount, d.date, d.comment, req.user.username],
+      "INSERT INTO debts (paid, direction, debtFrom, personId, accountId, amount, date, comment, user) VALUES (0, ?, ?, ?, ?, ?, ?, ?, ?)",
+      [d.direction, d.debtFrom, d.personId, d.accountId, d.amount, d.date, d.comment, req.user.username],
     );
     return { id: r.lastID, ...d };
   }),
@@ -737,10 +1137,10 @@ router.put(
   handle(async (req) => {
     const id = parseInt(req.params.id);
     if (isNaN(id)) throw bad("Некорректный ID операции");
-    const d = debtBody(req.body, { dateRequired: true });
+    const d = await debtBody(req.user.username, req.body, { dateRequired: true });
     const r = await q.run(
-      "UPDATE debts SET direction = ?, debtFrom = ?, accountId = ?, amount = ?, date = ?, comment = ? WHERE id = ? AND user = ?",
-      [d.direction, d.debtFrom, d.accountId, d.amount, d.date, d.comment, id, req.user.username],
+      "UPDATE debts SET direction = ?, debtFrom = ?, personId = ?, accountId = ?, amount = ?, date = ?, comment = ? WHERE id = ? AND user = ?",
+      [d.direction, d.debtFrom, d.personId, d.accountId, d.amount, d.date, d.comment, id, req.user.username],
     );
     if (r.changes === 0) throw new HttpError(404, "Операция не найдена");
     return { message: "Операция обновлена" };
@@ -837,14 +1237,17 @@ router.post(
     );
     const left = Math.round((debt.amount - paid) * 100) / 100;
     if (left <= 0.005) throw bad("Долг уже закрыт");
+    // можно простить часть: amount не больше остатка
+    const amount = isBlank(req.body?.amount) ? left : parseAmount(req.body.amount, { positive: true });
+    if (amount - left > 0.005) throw bad(`Сумма больше остатка долга (${left.toLocaleString("ru-RU")} ₸)`);
     const date = parseDateTime(req.body?.date, { required: false });
     if (date < debt.date.replace("T", " ")) throw bad("Дата раньше даты долга");
     const comment = parseComment(req.body?.comment);
     const r = await q.run(
       "INSERT INTO debt_payments (debtId, accountId, amount, date, comment, user, forgiven) VALUES (?, NULL, ?, ?, ?, ?, 1)",
-      [debtId, left, date, comment, username],
+      [debtId, amount, date, comment, username],
     );
-    return { id: r.lastID, debtId, amount: left, date, comment, forgiven: 1 };
+    return { id: r.lastID, debtId, amount, date, comment, forgiven: 1 };
   }),
 );
 
@@ -890,8 +1293,11 @@ async function rolloverPlan(username, month) {
     "SELECT * FROM accounts WHERE month = ? AND isDeleted = 0 AND user = ?",
     [next, username],
   );
+  // все категории месяца (расходы и доходы); постоянные предлагаются отмеченными
   const plans = await q.all(
-    "SELECT * FROM limits WHERE month = ? AND isDeleted = 0 AND recurring = 1 AND user = ? ORDER BY id",
+    `SELECT l.*, COALESCE(c.name, l.name) AS name, COALESCE(c.recurring, 0) AS recurring
+     FROM limits l LEFT JOIN categories c ON c.id = l.categoryId
+     WHERE l.month = ? AND l.isDeleted = 0 AND l.user = ? ORDER BY l.kind, COALESCE(c.name, l.name) COLLATE NOCASE`,
     [month, username],
   );
   const targetPlans = await q.all(
@@ -909,15 +1315,21 @@ async function rolloverPlan(username, month) {
         id: a.id,
         name: a.name,
         closing: Math.round((a.opening + a.balanceDiff) * 100) / 100,
+        color: a.color ?? null,
         targetId: target?.id ?? null,
         targetOpening: target?.opening ?? null,
       };
     }),
     plans: plans.map((p) => ({
       id: p.id,
+      categoryId: p.categoryId,
+      kind: p.kind,
       name: p.name,
       amount: p.amount,
-      exists: targetPlans.some((t) => key(t.name) === key(p.name)),
+      recurring: p.recurring,
+      exists: targetPlans.some((t) =>
+        p.categoryId ? t.categoryId === p.categoryId : key(t.name) === key(p.name),
+      ),
     })),
   };
 }
@@ -938,7 +1350,10 @@ router.post(
     const pick = (ids) => (item) => !Array.isArray(ids) || ids.includes(item.id);
     const plan = await rolloverPlan(username, month);
     const accounts = plan.accounts.filter(pick(req.body.accountIds));
-    const plans = plan.plans.filter(pick(req.body.planIds));
+    // по умолчанию переносим только постоянные категории
+    const plans = plan.plans.filter(
+      Array.isArray(req.body.planIds) ? pick(req.body.planIds) : (p) => p.recurring,
+    );
     const result = { createdAccounts: 0, updatedAccounts: 0, createdPlans: 0 };
 
     await q.exec("BEGIN");
@@ -953,8 +1368,8 @@ router.post(
           result.updatedAccounts++;
         } else {
           await q.run(
-            "INSERT INTO accounts (name, opening, month, isDeleted, user) VALUES (?, ?, ?, 0, ?)",
-            [a.name, a.closing, plan.next, username],
+            "INSERT INTO accounts (name, opening, month, color, isDeleted, user) VALUES (?, ?, ?, ?, 0, ?)",
+            [a.name, a.closing, plan.next, a.color, username],
           );
           result.createdAccounts++;
         }
@@ -962,8 +1377,8 @@ router.post(
       for (const p of plans) {
         if (p.exists) continue;
         await q.run(
-          "INSERT INTO limits (name, amount, month, recurring, isDeleted, user) VALUES (?, ?, ?, 1, 0, ?)",
-          [p.name, p.amount, plan.next, username],
+          "INSERT INTO limits (name, amount, month, recurring, isDeleted, user, categoryId, kind) VALUES (?, ?, ?, 0, 0, ?, ?, ?)",
+          [p.name, p.amount, plan.next, username, p.categoryId, p.kind],
         );
         result.createdPlans++;
       }

@@ -25,8 +25,35 @@
         </label>
 
         <div class="fld">
-          <span>Месяц</span>
-          <MonthGrid v-model="period" />
+          <span>Цвет карточки</span>
+          <div class="preview" :style="previewStyle">
+            <b>{{ name || "Новый счёт" }}</b>
+            <span class="num">{{ fmtMoney(balance || 0) }}</span>
+          </div>
+          <div class="swatches">
+            <button
+              type="button"
+              class="sw auto"
+              :class="{ on: !color }"
+              title="По названию"
+              @click="color = null"
+            >
+              Авто
+            </button>
+            <button
+              v-for="c in CARD_COLORS"
+              :key="c.key"
+              type="button"
+              class="sw"
+              :class="{ on: color === c.key }"
+              :title="c.label"
+              :style="{ background: `linear-gradient(135deg, ${c.c[0]}, ${c.c[1]})` }"
+              @click="color = c.key"
+            >
+              <Ic v-if="color === c.key" name="check" :size="16" />
+            </button>
+          </div>
+          <small class="note">Цвет сохранится у счёта во всех месяцах</small>
         </div>
       </div>
 
@@ -53,15 +80,15 @@
 </template>
 
 <script setup>
-import MonthGrid from "./MonthGrid.vue";
-import { ref, watch } from "vue";
-import { monthYearToMs, msToMMyyyy } from "../utils";
+import { ref, watch, computed } from "vue";
+import { CARD_COLORS, accountTheme, fmtMoney } from "../utils";
 import { confirm } from "../confirm";
 import { createAccount, deleteAccount, editAccount } from "../api";
 
 const props = defineProps({
   show: Boolean,
   account: Object,
+  month: String, // MMYYYY — текущий месяц периода
 });
 
 const emit = defineEmits(["update:show", "updateAll"]);
@@ -74,13 +101,15 @@ watch(
 );
 watch(show, (v) => emit("update:show", v));
 
-const today = new Date();
-const firstDay = new Date(today.getFullYear(), today.getMonth(), 1);
-
 const name = ref("");
 const balance = ref(0);
-const period = ref(firstDay.valueOf());
+const color = ref(null);
 const saving = ref(false);
+
+const previewStyle = computed(() => {
+  const [c1, c2] = accountTheme({ name: name.value, color: color.value });
+  return { background: `linear-gradient(135deg, ${c1}, ${c2})` };
+});
 
 watch(
   () => [props.account, props.show],
@@ -88,11 +117,11 @@ watch(
     if (!a) {
       name.value = "";
       balance.value = 0;
-      period.value = firstDay.valueOf();
+      color.value = null;
     } else {
       name.value = a.name;
       balance.value = a.opening;
-      period.value = monthYearToMs(a.month);
+      color.value = a.color || null;
     }
   },
   { immediate: true },
@@ -128,8 +157,9 @@ async function save() {
   try {
     const body = {
       name: name.value,
-      month: msToMMyyyy(period.value),
+      month: props.account?.month || props.month,
       opening: balance.value ?? 0,
+      color: color.value,
     };
     if (props.account) await editAccount(props.account.id, body);
     else await createAccount(body);
@@ -140,3 +170,64 @@ async function save() {
   }
 }
 </script>
+
+<style scoped>
+.preview {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  height: 74px;
+  padding: 14px 16px;
+  border-radius: 16px;
+  color: #fff;
+  box-shadow: 0 10px 22px -14px rgba(0, 0, 0, 0.6);
+}
+.preview b {
+  font-size: 15px;
+  align-self: flex-start;
+}
+.preview span {
+  font-size: 17px;
+  font-weight: 800;
+}
+.swatches {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(40px, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+.sw {
+  height: 40px;
+  border: 0;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  color: #fff;
+  cursor: pointer;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.08);
+  transition: transform 0.12s;
+}
+.sw.on {
+  box-shadow: 0 0 0 2px #fff, 0 0 0 4px var(--ink);
+}
+.sw:active {
+  transform: scale(0.94);
+}
+.sw.auto {
+  grid-column: span 2;
+  background: var(--field);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.sw.auto.on {
+  box-shadow: 0 0 0 2px #fff, 0 0 0 4px var(--ink);
+}
+.note {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+</style>

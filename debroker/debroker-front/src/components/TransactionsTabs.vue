@@ -1,14 +1,5 @@
 <template>
   <section>
-    <div class="sec-head">
-      <h3>Операции</h3>
-      <div class="sec-actions">
-        <button class="ghost-btn dark" title="Добавить" @click="setModalOpen(null)">
-          <Ic name="plus" :size="20" />
-        </button>
-      </div>
-    </div>
-
     <div class="panel">
       <n-tabs type="segment" animated v-model:value="currentTab">
         <n-tab name="expenses" tab="Расходы" />
@@ -30,7 +21,7 @@
           <n-select
             v-if="currentTab === 'expenses'"
             placeholder="Категория"
-            :options="limits.map(({ id, name }) => ({ label: name, value: id }))"
+            :options="limits.filter((l) => (l.kind || 'expense') === 'expense').map(({ id, name }) => ({ label: name, value: id }))"
             v-model:value="selectedLimit"
             clearable
           />
@@ -101,6 +92,7 @@
                 }}
               </div>
               <div v-else-if="op.type === 'debtPayment' && op.forgiven" class="tx-note">без денег</div>
+              <div v-else-if="op.type === 'transfer' && op.fee > 0" class="tx-note fee">+ комиссия {{ fmtMoney(op.fee) }}</div>
             </div>
           </div>
         </template>
@@ -111,7 +103,7 @@
 </template>
 
 <script setup>
-import { ref, computed } from "vue";
+import { ref, computed, watch } from "vue";
 import { fmtMoney } from "../utils";
 
 const currentTab = ref("expenses");
@@ -131,7 +123,9 @@ const debtFilter = ref("all");
 const sortField = ref("date");
 const sortOrder = ref("desc");
 
-const emit = defineEmits(["setModalOpen"]);
+const emit = defineEmits(["setModalOpen", "tab"]);
+// текущая вкладка → тип новой операции для кнопки «+»
+watch(currentTab, (v) => emit("tab", tabTypeMap[v]), { immediate: true });
 
 function setModalOpen(transaction) {
   emit("setModalOpen", transaction, tabTypeMap[currentTab.value]);
@@ -209,6 +203,7 @@ const parseDate = (s) => new Date(String(s).replace(" ", "T"));
 
 function title(op) {
   if (op.type === "expense") return op.limitName || "Без категории";
+  if (op.type === "income") return op.category || "Без источника";
   if (op.type === "income") return op.category;
   if (op.type === "inflow") return op.category || "Поступление";
   if (op.type === "transfer") return `${op.accountName} → ${op.accountToName}`;
@@ -473,6 +468,9 @@ const tabSum = computed(() => {
   font-weight: 700;
   color: var(--warn);
   white-space: nowrap;
+}
+.tx-note.fee {
+  color: var(--neg);
 }
 .tx-note.done {
   color: var(--pos);

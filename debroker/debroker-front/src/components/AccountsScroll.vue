@@ -43,10 +43,10 @@
             class="acc-row"
             @click="setModalOpen(acc)"
           >
-            <span class="dot" :style="{ background: cardTheme(acc.name)[0] }"></span>
+            <span class="dot" :style="{ background: accountTheme(acc)[0] }"></span>
             <div class="acc-row-main">
               <div class="acc-row-name">{{ acc.name }}</div>
-              <div class="acc-row-sub">{{ formatMonthYear(acc.month) }}</div>
+              <div class="acc-row-sub">на начало месяца {{ fmtMoney(acc.opening) }}</div>
             </div>
             <div class="num acc-row-bal">{{ fmtMoney(acc.opening + acc.balanceDiff) }}</div>
           </div>
@@ -104,13 +104,7 @@
 
 <script setup>
 import { ref, computed, watch } from "vue";
-import {
-  formatMonthYear,
-  monthYearToMs,
-  cardTheme,
-  cardMonth,
-  fmtMoney,
-} from "../utils";
+import { accountTheme, cardMonth, fmtMoney } from "../utils";
 
 const emit = defineEmits(["setModalOpen", "rollover"]);
 
@@ -126,7 +120,7 @@ function setModalOpen(account) {
 }
 
 function cardStyle(acc) {
-  const [c1, c2] = cardTheme(acc.name);
+  const [c1, c2] = accountTheme(acc);
   return { "--c1": c1, "--c2": c2 };
 }
 
@@ -134,13 +128,12 @@ const VIEW_MODE_KEY = "accountsViewMode";
 const viewMode = ref(localStorage.getItem(VIEW_MODE_KEY) || "scroll");
 watch(viewMode, (v) => localStorage.setItem(VIEW_MODE_KEY, v));
 
-const sortField = ref("month");
+const sortField = ref("balance");
 const sortOrder = ref("desc");
 
 const sortFields = [
-  { label: "Название", value: "name" },
   { label: "Баланс", value: "balance" },
-  { label: "Месяц", value: "month" },
+  { label: "Название", value: "name" },
 ];
 
 const sortedAccounts = computed(() => {
@@ -151,10 +144,8 @@ const sortedAccounts = computed(() => {
 
     if (sortField.value === "name") {
       res = a.name.localeCompare(b.name);
-    } else if (sortField.value === "balance") {
-      res = a.opening + a.balanceDiff - (b.opening + b.balanceDiff);
     } else {
-      res = monthYearToMs(a.month) - monthYearToMs(b.month);
+      res = a.opening + a.balanceDiff - (b.opening + b.balanceDiff);
     }
 
     return sortOrder.value === "asc" ? res : -res;
