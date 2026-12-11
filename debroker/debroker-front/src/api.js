@@ -17,6 +17,23 @@ api.interceptors.request.use(
   (error) => Promise.reject(error),
 );
 
+// Защита от двойного нажатия: тот же POST (адрес + тело) в течение
+// нескольких секунд не уходит на сервер повторно — возвращается первый ответ.
+const POST_DEDUP_MS = 4000;
+const recentPosts = new Map();
+const rawPost = api.post.bind(api);
+api.post = (url, body, config) => {
+  const now = Date.now();
+  for (const [k, v] of recentPosts) if (now - v.at > POST_DEDUP_MS) recentPosts.delete(k);
+  const key = url + "|" + JSON.stringify(body ?? null);
+  const hit = recentPosts.get(key);
+  if (hit) return hit.promise;
+  const promise = rawPost(url, body, config);
+  recentPosts.set(key, { promise, at: now });
+  promise.catch(() => recentPosts.delete(key));
+  return promise;
+};
+
 export const login = async (username, password) => {
   const { data } = await axios.post("/api/login", {
     username,

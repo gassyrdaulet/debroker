@@ -371,6 +371,7 @@ async function openItem(it) {
   mergeInto.value = null;
   history.value = [];
   personDebts.value = [];
+  busy.value = false;
   itemOpen.value = true;
   histLoading.value = true;
   try {
@@ -409,8 +410,9 @@ async function saveItem() {
     else await editCategory(item.value.id, { ...body, recurring: editRecurring.value });
     emit("changed");
     itemOpen.value = false;
-  } finally {
+  } catch (e) {
     busy.value = false;
+    throw e;
   }
 }
 
@@ -423,8 +425,9 @@ async function toggleArchive() {
     else await editCategory(item.value.id, { isArchived });
     emit("changed");
     itemOpen.value = false;
-  } finally {
+  } catch (e) {
     busy.value = false;
+    throw e;
   }
 }
 
@@ -448,8 +451,9 @@ async function removeItem() {
     else await deleteCategory(item.value.id);
     emit("changed");
     itemOpen.value = false;
-  } finally {
+  } catch (e) {
     busy.value = false;
+    throw e;
   }
 }
 
@@ -470,8 +474,9 @@ async function doMerge() {
     emit("changed");
     itemOpen.value = false;
     message.success("Объединено", { duration: 1500 });
-  } finally {
+  } catch (e) {
     busy.value = false;
+    throw e;
   }
 }
 

@@ -103,6 +103,7 @@ const differs = (a) => a.targetId && Math.abs(a.targetOpening - a.closing) > 0.0
 watch(
   () => props.show,
   async (v) => {
+    if (v) saving.value = false;
     if (!v || !props.month) return;
     loading.value = true;
     data.value = null;
@@ -154,8 +155,9 @@ async function apply() {
     });
     emit("done", data.value.month);
     show.value = false;
-  } finally {
+  } catch (e) {
     saving.value = false;
+    throw e;
   }
 }
 </script>

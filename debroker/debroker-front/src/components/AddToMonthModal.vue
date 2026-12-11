@@ -98,6 +98,9 @@ watch(
   (v) => (show.value = v),
 );
 watch(show, (v) => emit("update:show", v));
+watch(show, (v) => {
+  if (v) saving.value = false;
+});
 
 const isIncome = computed(() => props.kind === "income");
 const sel = reactive({});
@@ -166,8 +169,9 @@ async function save() {
     await addLimitsBulk(props.month, items);
     emit("updateAll");
     show.value = false;
-  } finally {
+  } catch (e) {
     saving.value = false;
+    throw e;
   }
 }
 

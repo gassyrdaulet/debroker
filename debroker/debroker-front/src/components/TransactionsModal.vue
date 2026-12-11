@@ -291,6 +291,9 @@ watch(
   (v) => (show.value = v),
 );
 watch(show, (v) => emit("update:show", v));
+watch(show, (v) => {
+  if (v) saving.value = paying.value = false;
+});
 
 const type = ref("expense");
 const amount = ref(0);
@@ -509,6 +512,7 @@ function openPay(mode) {
   const same = props.accounts.find((a) => a.name === d.accountName);
   payAccount.value = same?.id ?? props.accounts[0]?.id ?? null;
   payDate.value = Date.now();
+  paying.value = false;
   payOpen.value = true;
 }
 
@@ -525,8 +529,9 @@ async function addPayment() {
     });
     payOpen.value = false;
     emit("updateAll");
-  } finally {
+  } catch (e) {
     paying.value = false;
+    throw e;
   }
 }
 
@@ -545,8 +550,9 @@ async function forgive() {
     await forgiveDebt(debt.value.id, { amount: payAmount.value, date: msToLocalISO(payDate.value) });
     payOpen.value = false;
     emit("updateAll");
-  } finally {
+  } catch (e) {
     paying.value = false;
+    throw e;
   }
 }
 
@@ -601,10 +607,10 @@ async function save() {
     emit("updateAll");
     close();
   } catch (e) {
+    // после успеха кнопка остаётся заблокированной, пока модалка закрывается
+    saving.value = false;
     if (e instanceof Warn) message.warning(e.message);
     else throw e;
-  } finally {
-    saving.value = false;
   }
 }
 
@@ -651,8 +657,9 @@ async function remove() {
     else await deleteOperation(id);
     emit("updateAll");
     close();
-  } finally {
+  } catch (e) {
     saving.value = false;
+    throw e;
   }
 }
 </script>

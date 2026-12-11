@@ -63,6 +63,9 @@ watch(
   (v) => (show.value = v),
 );
 watch(show, (v) => emit("update:show", v));
+watch(show, (v) => {
+  if (v) saving.value = false;
+});
 
 const isIncome = computed(() => props.limit?.kind === "income");
 const amount = ref(null);
@@ -108,8 +111,9 @@ async function confirmDelete() {
     await deleteLimit(props.limit.id);
     emit("updateAll");
     close();
-  } finally {
+  } catch (e) {
     saving.value = false;
+    throw e;
   }
 }
 
@@ -120,8 +124,9 @@ async function save() {
     await editLimit(props.limit.id, { amount: amount.value ?? 0, recurring: recurring.value });
     emit("updateAll");
     close();
-  } finally {
+  } catch (e) {
     saving.value = false;
+    throw e;
   }
 }
 </script>

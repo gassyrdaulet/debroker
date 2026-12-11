@@ -101,6 +101,9 @@ watch(
   (v) => (show.value = v),
 );
 watch(show, (v) => emit("update:show", v));
+watch(show, (v) => {
+  if (v) saving.value = false;
+});
 
 const name = ref("");
 const balance = ref(0);
@@ -150,8 +153,9 @@ async function deleteFunc() {
     await deleteAccount(props.account?.id);
     emit("updateAll");
     close();
-  } finally {
+  } catch (e) {
     saving.value = false;
+    throw e;
   }
 }
 
@@ -170,8 +174,9 @@ async function save() {
     else await createAccount(body);
     emit("updateAll");
     close();
-  } finally {
+  } catch (e) {
     saving.value = false;
+    throw e;
   }
 }
 </script>
